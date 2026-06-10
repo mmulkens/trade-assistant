@@ -35,21 +35,25 @@ from . import indicators as ind
 from . import ranking as rk
 from .strategy_a import StrategyA
 from .strategy_b import StrategyB
+from .strategy_c import StrategyC
+from .strategy_d import StrategyD
 
 
 # ---------------------------------------------------------------------------
 # Strategy registry
 #
 # Maps config names to strategy classes. Adding a new strategy requires:
-#   1. Create strategy_c.py with required_indicators and evaluate()
+#   1. Create the strategy module with required_indicators and evaluate()
 #   2. Import and register it here
-#   3. Add 'strategy_c' to active_strategies in config.yaml
+#   3. Add the name to active_strategies in config.yaml
 # No other files need to change.
 # ---------------------------------------------------------------------------
 
 _STRATEGY_MODULES: dict[str, type] = {
     "strategy_a": StrategyA,
     "strategy_b": StrategyB,
+    "strategy_c": StrategyC,
+    "strategy_d": StrategyD,
 }
 
 
@@ -91,9 +95,22 @@ class Signal:
     # --- Annotation fields (logged and stored, not part of the Risk Layer contract) ---
     strategy_a_fired: bool      # Did EMA Pullback fire?
     strategy_b_fired: bool      # Did Breakout fire?
+    strategy_c_fired: bool      # Did VCP Pre-Breakout fire?
+    strategy_d_fired: bool      # Did VCP Breakout fire?
     near_52wk_high: bool        # Price within near_52wk_high_pct% of 52-week high?
     market_regime: str          # 'bull' | 'bear' | 'unknown' at scan time
     rs_value: Optional[float]   # Stock / benchmark ratio at signal time
+
+    # VCP diagnostic fields (SE-38/SE-39) — populated on all signals when the
+    # VCP indicators are available; None when strategies C/D are not active.
+    # Logged on Strategy B signals too so gate distributions can be calibrated
+    # against known-outcome trades without waiting for C/D-specific data.
+    structure_compression_ratio: Optional[float] = None
+    down_vol_share_val: Optional[float]          = None
+    pivot_dryup_val: Optional[float]             = None
+    rs_proximity_pct_val: Optional[float]        = None
+    rs_slope_val: Optional[float]                = None
+
     run_type: str = 'eod'       # 'eod' | 'intraday' — execution context for the signal
     signal_rank: int = 0        # 1 = highest priority; assigned by scan() after ranking
 
@@ -146,6 +163,14 @@ class SignalEngine:
         self._benchmark: str = se["benchmark"]
         self._regime_filter: bool = bool(se.get("regime_filter", True))
         self._cache_dir: str = config["data_fetcher"]["cache_dir"]
+        # Two-EMA regime classification:
+        #   strong_bull : close >= EMA200 AND close >= EMA50
+        #   weak_bull   : close >= EMA200, close < EMA50 (intermediate trend broken)
+        #   bear        : close < EMA200
+        self._regime_ema_primary: int = se.get("regime_ema_primary", 200)
+        self._regime_ema_secondary: int = se.get("regime_ema_secondary", 50)
+        # RS slope lookback — used for VCP diagnostic computation (SE-38/SE-39)
+        self._rs_slope_bars: int = se.get("rs_slope_bars", 10)
 
         # --- Strategy registry ---
         # Active strategies are declared in config; unknown names are warned and skipped.
@@ -266,15 +291,6 @@ class SignalEngine:
                 )
 
             regime = self._market_regime(benchmark_df)
-
-            if self._regime_filter and regime == "bear":
-                self._logger.info({
-                    "event": "regime_filter_active",
-                    "regime": "bear",
-                    "tickers_skipped": len(tickers_or_prepared),
-                })
-                return []
-
             prepared = self.prepare(tickers_or_prepared, benchmark_df=benchmark_df)
             return self._scan_prepared(prepared, as_of_date=None, regime=regime, verbose=True)
 
@@ -297,9 +313,6 @@ class SignalEngine:
             else:
                 regime = self._market_regime(benchmark_slice)
 
-            if self._regime_filter and regime == "bear":
-                return []
-
             # verbose=False: suppress per-ticker skip debug logs during the WF day
             # loop. With 500+ tickers/day over 1000+ days this would write hundreds
             # of thousands of JSON lines and dominate wall-clock time.
@@ -310,9 +323,35 @@ class SignalEngine:
     # -----------------------------------------------------------------------
 
     def _market_regime(self, df: pd.DataFrame) -> str:
-        """Return 'bull' if benchmark close >= 200 EMA, else 'bear'."""
-        ema200 = ind.ema(df["close"], 200)
-        return "bull" if df["close"].iloc[-1] >= ema200.iloc[-1] else "bear"
+        """Classify the current market regime based on benchmark EMA alignment.
+
+        Returns one of three states:
+            'strong_bull'  close >= EMA_primary AND close >= EMA_secondary
+                           Both the long-term and intermediate trends are up.
+                           All current strategies (A, B, C, D) require this.
+            'weak_bull'    close >= EMA_primary, close < EMA_secondary
+                           Long-term trend intact but intermediate trend broken.
+                           Typical of late-stage bull corrections and relief rallies
+                           within a broader bear — the Dec 2022 false positive context.
+            'bear'         close < EMA_primary
+                           Long-term trend is down.  No current strategy is active.
+
+        Regime is computed on the benchmark (^GSPC) and is the same for all
+        strategies on a given scan day.  Each strategy declares which regimes it
+        accepts via its accepted_regimes class attribute.
+        """
+        close = df["close"].iloc[-1]
+        ema_primary   = ind.ema(df["close"], self._regime_ema_primary).iloc[-1]
+        ema_secondary = ind.ema(df["close"], self._regime_ema_secondary).iloc[-1]
+
+        if not self._regime_filter:
+            return "strong_bull"   # regime filter disabled → treat as always active
+
+        if close < ema_primary:
+            return "bear"
+        if close < ema_secondary:
+            return "weak_bull"
+        return "strong_bull"
 
     def _scan_prepared(
         self,
@@ -329,6 +368,22 @@ class SignalEngine:
         indicator series — a ~10× reduction in slice operations for the WF loop.
         """
         cutoff = pd.Timestamp(as_of_date) if as_of_date is not None else None
+
+        # Fast path: if no active strategy accepts the current regime, skip the
+        # entire ticker loop.  This avoids 500+ EMA-chain checks on bear days.
+        any_active = any(
+            regime in getattr(s, "accepted_regimes", {regime})
+            for _, s in self._strategies
+        )
+        if not any_active:
+            self._logger.info({
+                "event": "scan_complete",
+                "tickers_scanned": 0,
+                "signals_fired": 0,
+                "regime": regime,
+                "note": "no_strategy_accepts_regime",
+            })
+            return []
 
         signals: list[Signal] = []
         for ticker, data in prepared.items():
@@ -407,15 +462,24 @@ class SignalEngine:
             return None
 
         # --- Delegate to all active strategies ---
-        # Collect per-strategy results so annotation fields (strategy_a_fired,
-        # strategy_b_fired) can still be populated even with a dynamic registry.
+        # Each strategy declares which regimes it accepts.  Strategies whose
+        # accepted_regimes does not include the current regime are marked
+        # inactive for this bar without calling evaluate().
+        # Fast path: if no active strategy accepts the current regime, every
+        # ticker on this scan day would be skipped — return early.
         strategy_results: dict[str, tuple[bool, str]] = {}
         for name, strategy in self._strategies:
+            accepted = getattr(strategy, "accepted_regimes", None)
+            if accepted is not None and regime not in accepted:
+                strategy_results[name] = (False, f"regime_mismatch:{regime}")
+                continue
             fired, reason = strategy.evaluate(df, indicators)
             strategy_results[name] = (fired, reason)
 
         a_fired, a_reason = strategy_results.get("strategy_a", (False, "inactive"))
         b_fired, b_reason = strategy_results.get("strategy_b", (False, "inactive"))
+        c_fired, c_reason = strategy_results.get("strategy_c", (False, "inactive"))
+        d_fired, d_reason = strategy_results.get("strategy_d", (False, "inactive"))
 
         if not any(fired for fired, _ in strategy_results.values()):
             if verbose:
@@ -424,14 +488,29 @@ class SignalEngine:
                     "ticker": ticker,
                     "strategy_a_reason": a_reason,
                     "strategy_b_reason": b_reason,
+                    "strategy_c_reason": c_reason,
+                    "strategy_d_reason": d_reason,
                 })
             return None
 
-        signal_type = (
-            "pullback+breakout" if (a_fired and b_fired)
-            else "pullback" if a_fired
-            else "breakout"
-        )
+        # Signal type: use the most specific strategy that fired.
+        # D is a superset of B (same trigger, stricter gates), so when D fires
+        # B also fires — label the signal by the most specific match.
+        # C and D are mutually exclusive on any given bar (price below / above pivot).
+        if d_fired and a_fired:
+            signal_type = "pullback+vcp_breakout"
+        elif d_fired:
+            signal_type = "vcp_breakout"
+        elif c_fired and a_fired:
+            signal_type = "pullback+vcp_prebreakout"
+        elif c_fired:
+            signal_type = "vcp_prebreakout"
+        elif b_fired and a_fired:
+            signal_type = "pullback+breakout"
+        elif b_fired:
+            signal_type = "breakout"
+        else:
+            signal_type = "pullback"
 
         # --- Stop price (3-step) ---
         # Step 1: structural stop — lowest low of the past swing_low_period bars.
@@ -474,15 +553,52 @@ class SignalEngine:
         # --- Liquidity classification ---
         liquidity_class = self._classify_liquidity(df)
 
-        # --- RS line (annotation + Strategy B filter) ---
+        # --- RS line (annotation + Strategy B/C/D filter) ---
         # The rs_value on the Signal is always the raw ratio at signal time.
-        # Strategy B's evaluate() uses the full rs_line series from indicators
-        # to enforce the 52-week-high proximity filter before we get here.
+        # Strategy B/C/D evaluate() enforce the RS filter before we get here.
         rs_val: Optional[float] = None
         rs_series = indicators.get("rs_line")
         if rs_series is not None and len(rs_series) > 0:
             last_rs = rs_series.iloc[-1]
             rs_val = round(float(last_rs), 6) if not pd.isna(last_rs) else None
+
+        # --- VCP diagnostic fields (SE-38 / SE-39) ---
+        # Computed on every signal whenever the VCP indicators were pre-computed.
+        # This includes Strategy B-only signals so that gate value distributions
+        # can be calibrated against known trade outcomes (SE-39).
+        sc_ratio: Optional[float] = None
+        sc_s = indicators.get("structure_compression")
+        if sc_s is not None and len(sc_s) >= 1:
+            v = float(sc_s.iloc[-1])
+            if not pd.isna(v):
+                sc_ratio = round(v, 4)
+
+        dvs_val: Optional[float] = None
+        dvs_s = indicators.get("down_vol_share")
+        if dvs_s is not None and len(dvs_s) >= 1:
+            v = float(dvs_s.iloc[-1])
+            if not pd.isna(v):
+                dvs_val = round(v, 4)
+
+        pdr_val: Optional[float] = None
+        pdr_s = indicators.get("pivot_dryup_ratio")
+        if pdr_s is not None and len(pdr_s) >= 1:
+            v = float(pdr_s.iloc[-1])
+            if not pd.isna(v):
+                pdr_val = round(v, 4)
+
+        rs_prox: Optional[float] = None
+        rs_slope: Optional[float] = None
+        if rs_series is not None and len(rs_series) >= self._rs_slope_bars + 1:
+            rs_now = float(rs_series.iloc[-1])
+            if not pd.isna(rs_now):
+                bars_52wk = min(252, len(rs_series))
+                rs_peak   = float(rs_series.iloc[-bars_52wk:].max())
+                if rs_peak > 0:
+                    rs_prox = round((rs_peak - rs_now) / rs_peak * 100, 2)
+                rs_ago = float(rs_series.iloc[-(self._rs_slope_bars + 1)])
+                if not pd.isna(rs_ago):
+                    rs_slope = round((rs_now - rs_ago) / self._rs_slope_bars, 8)
 
         signal = Signal(
             instrument_id=ticker,
@@ -502,9 +618,16 @@ class SignalEngine:
             stop_method=stop_method,
             strategy_a_fired=a_fired,
             strategy_b_fired=b_fired,
+            strategy_c_fired=c_fired,
+            strategy_d_fired=d_fired,
             near_52wk_high=near_52wk,
             market_regime=regime,
             rs_value=rs_val,
+            structure_compression_ratio=sc_ratio,
+            down_vol_share_val=dvs_val,
+            pivot_dryup_val=pdr_val,
+            rs_proximity_pct_val=rs_prox,
+            rs_slope_val=rs_slope,
             run_type='eod',
         )
 
@@ -525,11 +648,18 @@ class SignalEngine:
             "liquidity_class": liquidity_class,
             "strategy_a": a_fired,
             "strategy_b": b_fired,
+            "strategy_c": c_fired,
+            "strategy_d": d_fired,
             "near_52wk_high": near_52wk,
             "rs_value": rs_val,
             "ema21": round(e21, 4),
             "macd_hist": round(float(macd_hist_series.iloc[-1]), 6) if macd_hist_series is not None else None,
             "atr": round(atr_val, 4),
+            "vcp_structure_compression": sc_ratio,
+            "vcp_down_vol_share": dvs_val,
+            "vcp_pivot_dryup": pdr_val,
+            "vcp_rs_proximity_pct": rs_prox,
+            "vcp_rs_slope": rs_slope,
         })
         return signal
 

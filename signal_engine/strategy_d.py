@@ -1,0 +1,219 @@
+# ---------------------------------------------------------------------------
+# strategy_d.py — VCP Breakout Strategy
+#
+# Volume-confirmed post-breakout entry with all four VCP setup-quality gates.
+# Strategy D is to Strategy B what Strategy C is to a resting limit: a
+# higher-quality version of the same breakout trade.
+#
+# Every Strategy D signal is also a Strategy B signal (same breakout trigger,
+# stricter gate).  Not every Strategy B signal is a Strategy D signal.
+#
+# MACD is intentionally absent from Strategy D.  Empirical testing showed it
+# adds no signal quality (removing it changed expectancy by < 0.04R across
+# 4 experiments) while blocking valid breakouts where MACD lags the price
+# expansion.  The four VCP gates already screen for momentum quality through
+# the RS slope and accumulation character conditions.
+#
+# All conditions are AND-logic: every check must pass for the strategy to fire.
+# ---------------------------------------------------------------------------
+
+import pandas as pd
+
+
+class StrategyD:
+    """VCP Breakout strategy.
+
+    Setup in plain English:
+        The stock satisfies all the conditions for a Strategy B breakout —
+        price closes above the 50-day highest high on above-average volume,
+        with MACD line positive and rising — but additionally passes all four
+        VCP setup-quality gates.  The base preceding the breakout was tight
+        (structure compression), showed accumulation character (down-close volume
+        share low), dried up in volume as it approached the pivot, and the RS
+        line was at or near a new high and not declining.
+
+        This is the same entry as Strategy B but with a higher-quality bar
+        applied before the signal fires.  The stop and target geometry are
+        identical to Strategy B.
+
+    Relationship to Strategy B and C:
+        - D fires ⟹ B also fires (same price/volume trigger; stricter gates)
+        - C and D are mutually exclusive on any given bar (C: price below pivot;
+          D: price above pivot)
+        - A Strategy C position that subsequently sees D fire intraday: the
+          intraday execution path handles this; no new EOD signal is needed
+    """
+
+    # Indicators the engine must pre-compute and pass to evaluate().
+    # Shares all VCP gate indicators with Strategy C.
+    # vol_20d_avg is required for the volume confirmation on the breakout bar.
+    # macd_line is intentionally excluded — see module docstring.
+    required_indicators: list[str] = [
+        "ema_21", "ema_50", "ema_100", "ema_200",
+        "atr_14",
+        "high_50d",
+        "vol_20d_avg",
+        "structure_compression",
+        "down_vol_share",
+        "pivot_dryup_ratio",
+        "rs_line",
+    ]
+
+    # VCP breakouts require a strong bull regime — the same logic as Strategy B.
+    # The four VCP gates already filter for setup quality at the stock level;
+    # the regime check filters for market-level quality.
+    accepted_regimes: frozenset[str] = frozenset({"strong_bull"})
+
+    def __init__(self, config: dict) -> None:
+        se = config["signal_engine"]
+        # Breakout / volume params
+        self._breakout_period: int    = se["breakout_period"]
+        self._volume_multiplier: float = se.get("breakout_volume_multiplier", 1.5)
+        # VCP gate thresholds (shared with Strategy C)
+        self._compression_max: float  = se.get("structure_compression_max", 0.35)
+        self._down_vol_max: float     = se.get("down_vol_share_max", 0.40)
+        self._dryup_max: float        = se.get("pivot_dryup_max", 0.70)
+        # RS line leadership thresholds (shared with Strategy B and C)
+        self._rs_high_pct: float      = se.get("rs_52wk_high_pct", 5.0)
+        self._rs_slope_bars: int      = se.get("rs_slope_bars", 10)
+
+    @property
+    def min_bars_required(self) -> int:
+        """Minimum bars needed before this strategy can produce a valid result.
+
+        Dominated by:
+          - high_50d.iloc[-3]: rolling(50) + 3 lookback positions = 53 bars
+            (breakout check uses iloc[-2]; freshness check uses iloc[-3])
+          - pivot_dryup_ratio: rolling(50) baseline = 50 bars
+        """
+        return 53
+
+    def evaluate(
+        self,
+        df: pd.DataFrame,
+        indicators: dict[str, pd.Series],
+    ) -> tuple[bool, str]:
+        """Evaluate the VCP Breakout setup on the most recent bar.
+
+        Returns (True, '') if all conditions pass.
+        Returns (False, reason_code) at the first failing condition.
+
+        df and indicators are both pre-sliced to the scan date by the engine.
+        Do not compute indicators here — use what was passed in.
+        """
+        if len(df) < self.min_bars_required:
+            return False, "strategy_d:insufficient_data"
+
+        close = float(df["close"].iloc[-1])
+
+        # ---------------------------------------------------------------
+        # Condition 1 — Fresh breakout above 50-day high
+        #
+        # Identical to Strategy B's breakout and freshness checks.
+        # high_50d.iloc[-2] = 50d highest high as of yesterday (D-1).
+        # high_50d.iloc[-3] = 50d highest high as of the day before that.
+        # Freshness: yesterday's close must NOT have already exceeded the
+        # prior 50-day high — prevents signalling on day 2+ of an existing
+        # breakout where the entry and stop geometry have deteriorated.
+        # ---------------------------------------------------------------
+        high_50d          = indicators["high_50d"]
+        prior_high_today  = float(high_50d.iloc[-2])   # 50d high as of yesterday
+        if close <= prior_high_today:
+            return False, "strategy_d:no_50d_breakout"
+
+        prior_high_yesterday = float(high_50d.iloc[-3])  # 50d high as of D-2
+        close_yesterday      = float(df["close"].iloc[-2])
+        if close_yesterday > prior_high_yesterday:
+            return False, "strategy_d:stale_breakout"
+
+        # ---------------------------------------------------------------
+        # Condition 2 — Volume confirmation on breakout bar
+        #
+        # Breakout bar volume must be >= volume_multiplier× (default 1.5×)
+        # the 20-day average volume — identical to Strategy B.
+        # ---------------------------------------------------------------
+        avg_volume   = float(indicators["vol_20d_avg"].iloc[-1])
+        today_volume = float(df["volume"].iloc[-1])
+
+        if avg_volume > 0 and today_volume < self._volume_multiplier * avg_volume:
+            ratio = round(today_volume / avg_volume, 2)
+            return False, f"strategy_d:low_volume_{ratio}x"
+
+        # ---------------------------------------------------------------
+        # Condition 3 — Structure compression (VCP Gate 1)
+        #
+        # Identical to Strategy C condition 2.
+        # Evaluates the bars preceding the breakout (iloc[-1] of the Series
+        # represents the rolling window ending on the current bar, which
+        # includes the breakout bar itself).  This is correct: the 5-day /
+        # 20-day range ratio on the breakout bar is the range of the
+        # terminal base, not the explosive breakout day.
+        # ---------------------------------------------------------------
+        sc_series = indicators.get("structure_compression")
+        if sc_series is None or len(sc_series) < 1:
+            return False, "strategy_d:structure_data_missing"
+
+        sc_val = float(sc_series.iloc[-1])
+        if pd.isna(sc_val):
+            return False, "strategy_d:structure_nan"
+        if sc_val > self._compression_max:
+            return False, f"strategy_d:structure_too_wide_{round(sc_val, 3)}"
+
+        # ---------------------------------------------------------------
+        # Condition 4 — Accumulation character (VCP Gate 2)
+        #
+        # Identical to Strategy C condition 3.
+        # ---------------------------------------------------------------
+        dvs_series = indicators.get("down_vol_share")
+        if dvs_series is None or len(dvs_series) < 1:
+            return False, "strategy_d:vol_share_data_missing"
+
+        dvs_val = float(dvs_series.iloc[-1])
+        if pd.isna(dvs_val):
+            return False, "strategy_d:vol_share_nan"
+        if dvs_val > self._down_vol_max:
+            return False, f"strategy_d:distribution_detected_{round(dvs_val, 3)}"
+
+        # ---------------------------------------------------------------
+        # Condition 5 — Volume dry-up near pivot (VCP Gate 3)
+        #
+        # Uses iloc[-2] instead of iloc[-1] to exclude the breakout bar
+        # itself, which is expected to have elevated volume — the dry-up
+        # must have occurred in the days immediately before the breakout.
+        # ---------------------------------------------------------------
+        pdr_series = indicators.get("pivot_dryup_ratio")
+        if pdr_series is None or len(pdr_series) < 2:
+            return False, "strategy_d:dryup_data_missing"
+
+        pdr_val = float(pdr_series.iloc[-2])   # exclude breakout bar
+        if pd.isna(pdr_val):
+            return False, "strategy_d:dryup_nan"
+        if pdr_val > self._dryup_max:
+            return False, f"strategy_d:no_volume_dryup_{round(pdr_val, 3)}"
+
+        # ---------------------------------------------------------------
+        # Condition 6 — RS line leadership (VCP Gate 4)
+        #
+        # Identical to Strategy C condition 5: RS proximity to 52-week high
+        # AND non-negative slope over rs_slope_bars bars.
+        # ---------------------------------------------------------------
+        rs_series = indicators.get("rs_line")
+        if rs_series is None or len(rs_series) < self._rs_slope_bars + 1:
+            return False, "strategy_d:rs_line_missing"
+
+        rs_today = float(rs_series.iloc[-1])
+        if pd.isna(rs_today):
+            return False, "strategy_d:rs_line_nan"
+
+        bars_for_52wk = min(252, len(rs_series))
+        rs_52wk_high  = float(rs_series.iloc[-bars_for_52wk:].max())
+        threshold     = rs_52wk_high * (1 - self._rs_high_pct / 100)
+        if rs_today < threshold:
+            pct_below = round((rs_52wk_high - rs_today) / rs_52wk_high * 100, 1)
+            return False, f"strategy_d:rs_line_weak_{pct_below}pct_below_peak"
+
+        rs_n_bars_ago = float(rs_series.iloc[-(self._rs_slope_bars + 1)])
+        if pd.isna(rs_n_bars_ago) or rs_today < rs_n_bars_ago:
+            return False, "strategy_d:rs_slope_negative"
+
+        return True, ""

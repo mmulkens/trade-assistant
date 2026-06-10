@@ -37,6 +37,12 @@ class StrategyA:
         "atr_14",
     ]
 
+    # Market regimes in which this strategy is active.
+    # 'strong_bull': benchmark close above both EMA200 and EMA50 — both the
+    # long-term trend and the intermediate trend are pointing up.  Pullbacks to
+    # EMA21 in this context are high-probability continuation setups.
+    accepted_regimes: frozenset[str] = frozenset({"strong_bull"})
+
     def __init__(self, config: dict) -> None:
         pass  # All parameters come from the engine; strategy_a has no config of its own
 

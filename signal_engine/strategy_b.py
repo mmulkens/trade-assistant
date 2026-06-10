@@ -28,9 +28,11 @@ class StrategyB:
         50 days is the practical sweet spot between frequency and quality.
     """
 
-    # Indicators the engine must pre-compute and pass to evaluate()
-    # rs_line is optional — only present when a benchmark_df was provided to prepare().
-    # evaluate() degrades gracefully when it is absent.
+    # Indicators the engine must pre-compute and pass to evaluate().
+    # rs_line is mandatory (benchmark_df required by prepare()).
+    # The three VCP indicators are not used by evaluate() but are declared here
+    # so that the engine pre-computes them on Strategy B-only runs, enabling
+    # diagnostic logging of gate values on known-outcome trades (SE-39).
     required_indicators: list[str] = [
         "ema_21", "ema_50", "ema_100", "ema_200",
         "macd_line",
@@ -38,7 +40,16 @@ class StrategyB:
         "high_50d",
         "vol_20d_avg",
         "rs_line",
+        "structure_compression",
+        "down_vol_share",
+        "pivot_dryup_ratio",
     ]
+
+    # Breakouts from stocks already in confirmed uptrends require a strong bull
+    # regime.  A breakout during a bear-market relief rally (benchmark above
+    # EMA200 but below EMA50) has historically low follow-through probability —
+    # validated by the Dec 2022 cluster in simulation (7 losses, ~$8k drawdown).
+    accepted_regimes: frozenset[str] = frozenset({"strong_bull"})
 
     def __init__(self, config: dict) -> None:
         se = config["signal_engine"]

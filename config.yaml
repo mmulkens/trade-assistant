@@ -10,9 +10,9 @@
 # Risk management (enforced by the Risk Layer)
 # -----------------------------------------------------------------------------
 risk:
-  max_position_risk_pct: 1.0    # Maximum % of total portfolio value risked on a single trade
+  max_position_risk_pct: 1.25    # Maximum % of total portfolio value risked on a single trade
                                  # (entry price − stop price) × shares / portfolio value
-  max_open_risk_pct: 8.0        # Maximum total open risk across all positions combined
+  max_open_risk_pct: 10.0        # Maximum total open risk across all positions combined
                                  # Prevents over-exposure when multiple trades are open
   daily_loss_limit_pct: 3.0     # If the portfolio loses this % in a single day, halt all
                                  # new orders for the remainder of the session
@@ -25,7 +25,7 @@ risk:
 
   min_position_risk_pct: 0.5   # Minimum risk as % of portfolio for any single trade
                                  # Prevents entering with a trivial position when only a small
-                                 # sliver of the 8% open-risk room remains (e.g. $300 on $100k)
+                                 # sliver of the 6% open-risk room remains (e.g. $300 on $100k)
 
   db_path: './data/risk.db'     # SQLite database for open positions, realised P&L, system state
 
@@ -63,78 +63,114 @@ data_fetcher:
 signal_engine:
 
   # --- Active strategies (loaded dynamically; override with --strategies flag on WF CLI) ---
-  active_strategies: [strategy_a, strategy_b]
+  active_strategies: [strategy_a, strategy_b, strategy_c, strategy_d]
 
-  # --- Strategy A: EMA Pullback ---
-  ema_period: 21                # EMA period used as the pullback anchor
-                                 # 21 is a Fibonacci number widely used by institutional
-                                 # swing traders (Minervini / IBD); creates real support
 
-  # --- Strategy B: Breakout ---
-  breakout_period: 50           # Lookback bars for the highest-high breakout check
-                                 # 20 days fires too often; 52 weeks too rarely; 50 is the sweet spot
+  # ---------------------------------------------------------------------------
+  # Market regime
+  # ---------------------------------------------------------------------------
+  # The engine classifies the S&P 500 into three states each scan day and passes
+  # the result to every strategy.  Each strategy declares which states it accepts
+  # via its accepted_regimes class attribute — the engine never hard-blocks globally.
+  #
+  #   strong_bull  close >= EMA(regime_ema_primary) AND >= EMA(regime_ema_secondary)
+  #   weak_bull    close >= EMA(regime_ema_primary), below EMA(regime_ema_secondary)
+  #   bear         close < EMA(regime_ema_primary)
+  #
+  # All current strategies (A, B, C, D) require 'strong_bull'.
+  # A future ranging/mean-reversion strategy would declare {'weak_bull'} or
+  # {'weak_bull', 'bear'} in its accepted_regimes without changing anything here.
 
-  # --- Shared: conviction annotation ---
-  near_52wk_high_pct: 5         # Signal is marked 'elevated' if close is within this %
-                                 # of the 52-week high — indicates a leadership stock
+  benchmark: '^GSPC'              # Yahoo Finance ticker for the regime benchmark (S&P 500)
+  regime_filter: true             # Set false to treat every day as strong_bull (WF experiments)
+  regime_ema_primary: 200         # bear if benchmark close is below this EMA
+  regime_ema_secondary: 50        # weak_bull if above primary but below this EMA
+                                   # Blocks entries during bear-market relief rallies (e.g. Dec 2022)
 
-  # --- Market regime filter ---
-  benchmark: '^GSPC'            # Yahoo Finance ticker for the regime benchmark (S&P 500)
-                                 # If benchmark closes below its 200 EMA → bear regime → no signals
 
-  # --- MACD indicator (shared across both strategies) ---
-  macd_fast: 12                 # Fast EMA period for MACD line calculation
-  macd_slow: 26                 # Slow EMA period for MACD line calculation
-  macd_signal_period: 9         # Signal line period (EMA of the MACD line)
-                                 # Standard 12/26/9 parameters used across both strategies
+  # ---------------------------------------------------------------------------
+  # Common — shared across all strategies
+  # ---------------------------------------------------------------------------
 
-  # --- ATR (used for stop placement) ---
-  atr_period: 14                # Wilder's ATR lookback period
-                                 # Used to set a volatility-adjusted floor under the structural stop
+  # EMA chain (Guard A in engine._scan_one): 21 > 50 > 100 > 200 must be
+  # in bullish order before any strategy is evaluated on a given ticker.
+  ema_period: 21                  # Pullback anchor for Strategy A; part of chain for all
 
-  # --- Stop price calculation ---
-  swing_low_period: 10          # Bars to look back for the structural stop (lowest low)
-                                 # Stop is placed below the most recent swing low
-  stop_atr_multiplier: 2.5      # ATR floor multiplier: stop must be at least this many ATRs
-                                 # below entry — prevents stops that are too tight for daily noise
-  stop_hard_cap_pct: 10.0        # Maximum stop distance as % of entry price
-                                 # Prevents extreme stops on volatile names; signals that hit
-                                 # the cap are flagged with ⚠ CAP in the output
+  # ATR — Wilder's smoothing; used for stop-floor and position manager trail
+  atr_period: 14
 
-  # --- Target price ---
-  min_rr_ratio: 2.0             # Minimum reward:risk ratio for the technical target
-                                 # target = entry + (min_rr_ratio × risk)
-                                 # Note: the Order Executor re-checks R:R after adding costs
+  # Stop price — applied after any strategy fires, shared geometry
+  swing_low_period: 10            # Lookback bars for structural stop (lowest low)
+  stop_atr_multiplier: 2.0        # ATR floor: stop must be at least this many ATRs below entry
+  stop_hard_cap_pct: 12.0         # Maximum stop distance as % of entry price
 
-  # --- Strategy A: trend filter Guard B ---
-  trend_drawdown_guard_pct: 30.0  # Reject if price is more than this % below its recent high
-                                   # Catches freefall situations before lagging EMAs adjust
-  trend_drawdown_period: 20        # Lookback bars for the Guard B recent-high calculation
+  # Target price
+  min_rr_ratio: 2.0               # Minimum R:R for the technical target (entry + ratio × risk)
 
-  # --- Strategy B: RS line leadership filter ---
-  rs_52wk_high_pct: 5              # Strategy B rejects a breakout signal unless the RS line
-                                    # (stock price / benchmark price) is within this % of its
-                                    # own 52-week high.  A declining RS line means the stock
-                                    # was already losing ground to the market before the price
-                                    # breakout — these signals fail at a much higher rate.
-                                    # Set to 100 to effectively disable the filter.
+  # Guard B: freefall rejection — catches crashes before lagging EMAs adjust
+  trend_drawdown_guard_pct: 30.0
+  trend_drawdown_period: 20
 
-  # --- Strategy B: volume confirmation ---
-  breakout_volume_multiplier: 1.5  # Breakout bar must have volume >= this × 20-day average
-                                    # Ensures institutional participation; low-volume breakouts
-                                    # have significantly lower follow-through probability
+  # Conviction annotation: 'elevated' if close within this % of 52-week high
+  near_52wk_high_pct: 5
 
-  # --- Liquidity classification ---
-  liquidity_min_turnover: 1000000  # Average daily turnover (price × volume) below this value
-                                    # classifies an instrument as 'thin' (€1M threshold)
-                                    # Thin instruments use limit orders instead of market orders
-  liquidity_avg_days: 20           # Days to average for the turnover calculation
+  # Liquidity classification (affects order type downstream)
+  liquidity_min_turnover: 1000000
+  liquidity_avg_days: 20
 
-  # --- Output ---
-  db_path: './data/signals.db'  # SQLite database for persisting all fired signals
+  # Output
+  db_path: './data/signals.db'
 
-  regime_filter: true           # Set false to disable the bear-regime gate (for WF experiments)
-                                 # Default true — live runs always respect the regime filter
+
+  # ---------------------------------------------------------------------------
+  # Strategy A — EMA Pullback
+  # ---------------------------------------------------------------------------
+  # Enters when price pulls back to the 21 EMA and MACD histogram turns up.
+  # Accepted regimes: strong_bull
+  # No additional params beyond Common above (ema_period: 21 is the anchor).
+
+
+  # ---------------------------------------------------------------------------
+  # Strategy B — 50-Day Breakout
+  # ---------------------------------------------------------------------------
+  # Enters on a fresh close above the 50-day highest high with MACD and volume.
+  # Accepted regimes: strong_bull
+
+  breakout_period: 50             # Lookback bars for highest-high breakout check
+
+  # MACD — shared with Strategy C; excluded from Strategy D by design
+  macd_fast: 12
+  macd_slow: 26
+  macd_signal_period: 9
+
+  breakout_volume_multiplier: 1.5 # Breakout bar must be >= this × 20-day avg volume
+
+  # RS line leadership filter: reject unless RS line is within this % of its
+  # own 52-week high.  Set to 100 to effectively disable.
+  rs_52wk_high_pct: 5
+
+
+  # ---------------------------------------------------------------------------
+  # Strategies C and D — VCP Quality Gates
+  # ---------------------------------------------------------------------------
+  # All four gates must pass for a Strategy C or D signal to fire.
+  # Accepted regimes: strong_bull
+
+  # Gate 1 — Structure compression: 5-day range / 20-day range
+  structure_compression_max: 0.4  # Terminal week must be within 40% of full base range
+
+  # Gate 2 — Accumulation character: down-close volume / total volume (20 bars)
+  down_vol_share_max: 0.45        # <= 45% of volume on down-close days
+
+  # Gate 3 — Volume dry-up: recent avg volume / long-term avg volume
+  pivot_dryup_bars: 3             # Recent window (note: REGISTRY hardcodes rolling(5) — TODO)
+  pivot_dryup_max: 0.85           # Recent avg must be <= 85% of 50-bar baseline
+
+  # Gate 4 — RS line leadership slope (proximity uses rs_52wk_high_pct above)
+  rs_slope_bars: 10               # RS slope must be >= 0 over this many bars
+
+  # Strategy C only: proximity to pivot
+  vcp_proximity_pct: 5            # Price must be within 5% below the 50-day pivot
 
 
 # -----------------------------------------------------------------------------

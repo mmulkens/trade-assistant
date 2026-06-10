@@ -118,21 +118,84 @@ def rs_line(close: pd.Series, benchmark_close: pd.Series) -> pd.Series:
 # ---------------------------------------------------------------------------
 
 REGISTRY: dict[str, Callable] = {
+
+    # -----------------------------------------------------------------------
+    # Common — used by every trend-following strategy (A, B, C, D)
+    # -----------------------------------------------------------------------
+
+    # EMA chain: Guard A in the engine checks 21 > 50 > 100 > 200 alignment.
+    # Individual strategies use specific EMAs for their own entry conditions.
     "ema_21":      lambda df, **_: ema(df["close"], 21),
     "ema_50":      lambda df, **_: ema(df["close"], 50),
     "ema_100":     lambda df, **_: ema(df["close"], 100),
     "ema_200":     lambda df, **_: ema(df["close"], 200),
-    "macd_line":   lambda df, **_: macd(df["close"], 12, 26, 9)[0],
-    "macd_signal": lambda df, **_: macd(df["close"], 12, 26, 9)[1],
-    "macd_hist":   lambda df, **_: macd(df["close"], 12, 26, 9)[2],
+
+    # ATR: used for the stop ATR-floor and the position manager's trailing stop.
     "atr_14":      lambda df, **_: atr(df, 14),
+
+    # RS line: stock price / benchmark price.  Mandatory — benchmark_df must
+    # be supplied to prepare(); strategies B, C, D filter on RS leadership.
     "rs_line":     lambda df, benchmark_df=None, **_: (
                        rs_line(df["close"], benchmark_df["close"])
                        if benchmark_df is not None else pd.Series(dtype=float)
                    ),
-    "high_50d":    lambda df, **_: df["high"].rolling(50).max(),
-    "high_52wk":   lambda df, **_: df["high"].rolling(252).max(),
+
+    # Average volume baseline: used for breakout volume confirmation (B, D)
+    # and as a reference for the pivot dry-up gate (C, D).
     "vol_20d_avg": lambda df, **_: df["volume"].rolling(20).mean(),
+
+    # -----------------------------------------------------------------------
+    # Breakout / pivot reference — Strategies B, C, D
+    # -----------------------------------------------------------------------
+
+    # 50-day highest high: the pivot level for breakout detection (B, D) and
+    # pre-breakout proximity check (C).  iloc[-2] gives the 50d high as of
+    # yesterday (excludes today's bar) to avoid look-ahead bias.
+    "high_50d":    lambda df, **_: df["high"].rolling(50).max(),
+
+    # -----------------------------------------------------------------------
+    # Momentum — Strategies A, B, C
+    # -----------------------------------------------------------------------
+
+    # Standard 12/26/9 MACD decomposed into three named entries so callers
+    # never unpack tuples.  Strategy A uses the histogram (pullback momentum
+    # direction); Strategies B and C use the MACD line (trend confirmation).
+    # Strategy D intentionally excludes MACD — see strategy_d.py docstring.
+    "macd_line":   lambda df, **_: macd(df["close"], 12, 26, 9)[0],
+    "macd_signal": lambda df, **_: macd(df["close"], 12, 26, 9)[1],
+    "macd_hist":   lambda df, **_: macd(df["close"], 12, 26, 9)[2],
+
+    # -----------------------------------------------------------------------
+    # VCP setup-quality gates — Strategies C and D
+    # -----------------------------------------------------------------------
+
+    # Gate 1 — Structure compression: 5-day price range / 20-day price range.
+    # Measures whether the terminal week of a base is geometrically contained
+    # within the full consolidation range.  Low ratio = tight terminal squeeze.
+    # Zero 20d range replaced with NaN so edge cases propagate cleanly.
+    "structure_compression": lambda df, **_: (
+        (df["high"].rolling(5).max() - df["low"].rolling(5).min()) /
+        (df["high"].rolling(20).max() - df["low"].rolling(20).min())
+        .replace(0, float("nan"))
+    ),
+
+    # Gate 2 — Accumulation character: fraction of rolling 20-bar volume on
+    # down-close days (close < prior close, not close < open).  Low ratio means
+    # most base volume was accumulation (up-close) rather than distribution.
+    "down_vol_share": lambda df, **_: (
+        df["volume"].where(df["close"] < df["close"].shift(1), 0.0)
+        .rolling(20).sum()
+        / df["volume"].rolling(20).sum().replace(0, float("nan"))
+    ),
+
+    # Gate 3 — Volume dry-up: 5-bar avg volume / 50-bar avg volume.
+    # Captures the supply exhaustion in the final days before the pivot:
+    # sellers have gone quiet.  Ratio <= 0.80 means recent volume is
+    # meaningfully below the long-term baseline.
+    "pivot_dryup_ratio": lambda df, **_: (
+        df["volume"].rolling(5).mean()
+        / df["volume"].rolling(50).mean().replace(0, float("nan"))
+    ),
 }
 
 
