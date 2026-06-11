@@ -169,32 +169,37 @@ REGISTRY: dict[str, Callable] = {
     # VCP setup-quality gates — Strategies C and D
     # -----------------------------------------------------------------------
 
-    # Gate 1 — Structure compression: 5-day price range / 20-day price range.
-    # Measures whether the terminal week of a base is geometrically contained
+    # Gate 1 — Structure compression: short-window range / long-window range.
+    # Measures whether the terminal squeeze of a base is geometrically contained
     # within the full consolidation range.  Low ratio = tight terminal squeeze.
-    # Zero 20d range replaced with NaN so edge cases propagate cleanly.
-    "structure_compression": lambda df, **_: (
-        (df["high"].rolling(5).max() - df["low"].rolling(5).min()) /
-        (df["high"].rolling(20).max() - df["low"].rolling(20).min())
+    # Window sizes default to 5 / 20 bars; configurable via structure_short_bars
+    # and structure_long_bars in config.yaml.
+    # Zero long-window range replaced with NaN so edge cases propagate cleanly.
+    "structure_compression": lambda df, short_bars=5, long_bars=20, **_: (
+        (df["high"].rolling(short_bars).max() - df["low"].rolling(short_bars).min()) /
+        (df["high"].rolling(long_bars).max() - df["low"].rolling(long_bars).min())
         .replace(0, float("nan"))
     ),
 
-    # Gate 2 — Accumulation character: fraction of rolling 20-bar volume on
+    # Gate 2 — Accumulation character: fraction of rolling N-bar volume on
     # down-close days (close < prior close, not close < open).  Low ratio means
     # most base volume was accumulation (up-close) rather than distribution.
-    "down_vol_share": lambda df, **_: (
+    # Window defaults to 20 bars; configurable via down_vol_bars in config.yaml.
+    "down_vol_share": lambda df, down_vol_bars=20, **_: (
         df["volume"].where(df["close"] < df["close"].shift(1), 0.0)
-        .rolling(20).sum()
-        / df["volume"].rolling(20).sum().replace(0, float("nan"))
+        .rolling(down_vol_bars).sum()
+        / df["volume"].rolling(down_vol_bars).sum().replace(0, float("nan"))
     ),
 
-    # Gate 3 — Volume dry-up: 5-bar avg volume / 50-bar avg volume.
+    # Gate 3 — Volume dry-up: recent-window avg volume / baseline avg volume.
     # Captures the supply exhaustion in the final days before the pivot:
-    # sellers have gone quiet.  Ratio <= 0.80 means recent volume is
+    # sellers have gone quiet.  Ratio below the threshold means recent volume is
     # meaningfully below the long-term baseline.
-    "pivot_dryup_ratio": lambda df, **_: (
-        df["volume"].rolling(5).mean()
-        / df["volume"].rolling(50).mean().replace(0, float("nan"))
+    # Window sizes default to 5 / 50 bars; configurable via pivot_dryup_bars
+    # and pivot_dryup_baseline_bars in config.yaml.
+    "pivot_dryup_ratio": lambda df, dryup_bars=5, baseline_bars=50, **_: (
+        df["volume"].rolling(dryup_bars).mean()
+        / df["volume"].rolling(baseline_bars).mean().replace(0, float("nan"))
     ),
 }
 

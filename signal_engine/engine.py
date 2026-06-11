@@ -172,6 +172,13 @@ class SignalEngine:
         # RS slope lookback — used for VCP diagnostic computation (SE-38/SE-39)
         self._rs_slope_bars: int = se.get("rs_slope_bars", 10)
 
+        # VCP gate window params — passed to REGISTRY lambdas so config controls them
+        self._structure_short_bars: int = se.get("structure_short_bars", 5)
+        self._structure_long_bars: int = se.get("structure_long_bars", 20)
+        self._down_vol_bars: int = se.get("down_vol_bars", 20)
+        self._pivot_dryup_bars: int = se.get("pivot_dryup_bars", 5)
+        self._pivot_dryup_baseline_bars: int = se.get("pivot_dryup_baseline_bars", 50)
+
         # --- Strategy registry ---
         # Active strategies are declared in config; unknown names are warned and skipped.
         # Each entry is (registry_name, strategy_instance) so _scan_one() can map
@@ -249,7 +256,17 @@ class SignalEngine:
             df = df.copy()
             ind_cols: list[str] = []
             for name in required:
-                kwargs = {"benchmark_df": benchmark_df} if name == "rs_line" else {}
+                kwargs: dict = {}
+                if name == "rs_line":
+                    kwargs["benchmark_df"] = benchmark_df
+                elif name == "structure_compression":
+                    kwargs["short_bars"] = self._structure_short_bars
+                    kwargs["long_bars"] = self._structure_long_bars
+                elif name == "down_vol_share":
+                    kwargs["down_vol_bars"] = self._down_vol_bars
+                elif name == "pivot_dryup_ratio":
+                    kwargs["dryup_bars"] = self._pivot_dryup_bars
+                    kwargs["baseline_bars"] = self._pivot_dryup_baseline_bars
                 try:
                     df[name] = ind.compute(name, df, **kwargs)
                     ind_cols.append(name)

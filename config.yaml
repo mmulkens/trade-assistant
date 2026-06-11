@@ -156,15 +156,19 @@ signal_engine:
   # All four gates must pass for a Strategy C or D signal to fire.
   # Accepted regimes: strong_bull
 
-  # Gate 1 — Structure compression: 5-day range / 20-day range
-  structure_compression_max: 0.4  # Terminal week must be within 40% of full base range
+  # Gate 1 — Structure compression: short-window range / long-window range
+  structure_short_bars: 10         # Terminal squeeze window (bars)
+  structure_long_bars: 40         # Full consolidation baseline window (bars)
+  structure_compression_max: 0.35  # Terminal window must be within 40% of full base range
 
-  # Gate 2 — Accumulation character: down-close volume / total volume (20 bars)
+  # Gate 2 — Accumulation character: down-close volume / total volume
+  down_vol_bars: 20               # Rolling window (bars) for accumulation character check
   down_vol_share_max: 0.45        # <= 45% of volume on down-close days
 
   # Gate 3 — Volume dry-up: recent avg volume / long-term avg volume
-  pivot_dryup_bars: 3             # Recent window (note: REGISTRY hardcodes rolling(5) — TODO)
-  pivot_dryup_max: 0.85           # Recent avg must be <= 85% of 50-bar baseline
+  pivot_dryup_bars: 5             # Recent window (bars) for supply-exhaustion check
+  pivot_dryup_baseline_bars: 50   # Long-term baseline window (bars)
+  pivot_dryup_max: 0.85           # Recent avg must be <= 85% of baseline
 
   # Gate 4 — RS line leadership slope (proximity uses rs_52wk_high_pct above)
   rs_slope_bars: 10               # RS slope must be >= 0 over this many bars
@@ -189,9 +193,9 @@ position_manager:
     low_threshold_pct: 1.5      # ATR% below this = low volatility bucket
     high_threshold_pct: 3.0     # ATR% above this = high volatility bucket
                                  # Between the two thresholds = medium volatility
-    low_multiplier: 2.0         # Trailing stop distance = low_multiplier × ATR  (tight trail)
-    medium_multiplier: 2.5      # Trailing stop distance for medium-volatility instruments
-    high_multiplier: 3.0        # Trailing stop distance = high_multiplier × ATR (loose trail)
+    low_multiplier: 1.5         # Trailing stop distance = low_multiplier × ATR  (tight trail)
+    medium_multiplier: 2.0      # Trailing stop distance for medium-volatility instruments
+    high_multiplier: 2.5        # Trailing stop distance = high_multiplier × ATR (loose trail)
 
 
 # -----------------------------------------------------------------------------
