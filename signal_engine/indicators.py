@@ -93,12 +93,14 @@ def rs_line(close: pd.Series, benchmark_close: pd.Series) -> pd.Series:
     An RS line that is falling means it is underperforming, even if the
     stock itself is going up.
 
-    Benchmark is ^STOXX50E (Euro Stoxx 50).  The benchmark index may not
-    trade on every day the individual stock trades (different exchange
-    calendars), so we forward-fill the benchmark to align the two series
-    before dividing.
+    Benchmark is ^GSPC (S&P 500).  The benchmark index may not trade on every
+    day the individual stock trades (different exchange calendars), so we
+    forward-fill the benchmark to align the two series before dividing.
 
-    The RS value is an annotation on the signal — it is not a filter.
+    The RS value is both an annotation on the signal and a hard filter:
+    Strategies B, C and D reject signals whose RS line is not within
+    rs_52wk_high_pct% of its own 52-week high (C and D also require a
+    non-negative RS slope).
     """
     # Forward-fill handles calendar mismatches between stock and index
     aligned = benchmark_close.reindex(close.index, method="ffill")
@@ -148,22 +150,25 @@ REGISTRY: dict[str, Callable] = {
     # Breakout / pivot reference — Strategies B, C, D
     # -----------------------------------------------------------------------
 
-    # 50-day highest high: the pivot level for breakout detection (B, D) and
-    # pre-breakout proximity check (C).  iloc[-2] gives the 50d high as of
+    # N-day highest high: the pivot level for breakout detection (B, D) and
+    # pre-breakout proximity check (C).  Window comes from config.breakout_period
+    # (passed by the engine); callers use iloc[-2] to read the pivot as of
     # yesterday (excludes today's bar) to avoid look-ahead bias.
-    "high_50d":    lambda df, **_: df["high"].rolling(50).max(),
+    "high_50d":    lambda df, period=50, **_: df["high"].rolling(period).max(),
 
     # -----------------------------------------------------------------------
     # Momentum — Strategies A, B, C
     # -----------------------------------------------------------------------
 
-    # Standard 12/26/9 MACD decomposed into three named entries so callers
-    # never unpack tuples.  Strategy A uses the histogram (pullback momentum
-    # direction); Strategies B and C use the MACD line (trend confirmation).
-    # Strategy D intentionally excludes MACD — see strategy_d.py docstring.
-    "macd_line":   lambda df, **_: macd(df["close"], 12, 26, 9)[0],
-    "macd_signal": lambda df, **_: macd(df["close"], 12, 26, 9)[1],
-    "macd_hist":   lambda df, **_: macd(df["close"], 12, 26, 9)[2],
+    # MACD decomposed into three named entries so callers never unpack tuples.
+    # Periods come from config (macd_fast/macd_slow/macd_signal_period), passed
+    # by the engine; defaults preserve the standard 12/26/9 if not supplied.
+    # Strategy A uses the histogram (pullback momentum direction); Strategies B
+    # and C use the MACD line (trend confirmation).  Strategy D intentionally
+    # excludes MACD — see strategy_d.py docstring.
+    "macd_line":   lambda df, fast=12, slow=26, signal_period=9, **_: macd(df["close"], fast, slow, signal_period)[0],
+    "macd_signal": lambda df, fast=12, slow=26, signal_period=9, **_: macd(df["close"], fast, slow, signal_period)[1],
+    "macd_hist":   lambda df, fast=12, slow=26, signal_period=9, **_: macd(df["close"], fast, slow, signal_period)[2],
 
     # -----------------------------------------------------------------------
     # VCP setup-quality gates — Strategies C and D

@@ -72,10 +72,10 @@ class RiskLayer:
     def __init__(self, config: dict, logger: Logger) -> None:
         self._logger = logger
         rl = config["risk"]
-        self._max_position_risk_pct: float = rl["max_position_risk_pct"]        # RL-01: 1.5%
-        self._max_open_risk_pct: float = rl["max_open_risk_pct"]              # RL-02: 6.0%
-        self._daily_loss_limit_pct: float = rl["daily_loss_limit_pct"]        # RL-06: 3.0%
-        self._min_position_risk_pct: float = rl.get("min_position_risk_pct", 0.3)  # floor: 0.3%
+        self._max_position_risk_pct: float = rl["max_position_risk_pct"]        # RL-01 per-trade cap
+        self._max_open_risk_pct: float = rl["max_open_risk_pct"]              # RL-02 aggregate cap
+        self._daily_loss_limit_pct: float = rl["daily_loss_limit_pct"]        # RL-06 daily loss halt
+        self._min_position_risk_pct: float = rl.get("min_position_risk_pct", 0.3)  # min sizing floor
         self._portfolio_value_stub: float = rl["portfolio_value_stub"]        # Phase 1 stub (RL-04)
         self._thin_size_multiplier: float = rl.get("thin_size_multiplier", 0.5)    # RL-09
         self._db_path: str = rl["db_path"]
@@ -185,6 +185,17 @@ class RiskLayer:
         # -------------------------------------------------------------------
         standard_max_risk = portfolio_value * self._max_position_risk_pct / 100
         remaining_room    = portfolio_value * self._max_open_risk_pct / 100 - current_open_risk_amount
+
+        # Guard the no-room case before sizing: a non-positive remaining_room would
+        # make effective_max_risk non-positive and size_position() return negative
+        # shares, which slips past the shares == 0 branch below and surfaces a
+        # misleading "below_min_position_size" reason.  Reject explicitly here.
+        if remaining_room <= 0:
+            return _reject(
+                f"open_risk_cap_exceeded:"
+                f"no_room_remaining:{current_open_risk_pct:.3f}pct_vs_limit_{self._max_open_risk_pct}pct"
+            )
+
         effective_max_risk = min(standard_max_risk, remaining_room)
 
         sizing = calc.size_position(
@@ -198,16 +209,11 @@ class RiskLayer:
         )
 
         if sizing.shares == 0:
-            if remaining_room <= 0:
-                return _reject(
-                    f"open_risk_cap_exceeded:"
-                    f"no_room_remaining:{current_open_risk_pct:.3f}pct_vs_limit_{self._max_open_risk_pct}pct"
-                )
             return _reject("zero_shares:risk_per_share_too_large_or_invalid_prices")
 
         # Minimum position size: skip trivially small entries when only a sliver
-        # of the 6% room remains.  Prevents e.g. a $200-risk position on a $100k
-        # portfolio when the effective cap is reduced by a small remaining room.
+        # of the open-risk room remains.  Prevents e.g. a token-sized position
+        # when the effective cap is reduced by a small remaining room.
         if sizing.position_risk_pct < self._min_position_risk_pct:
             return _reject(
                 f"below_min_position_size:"
@@ -215,7 +221,7 @@ class RiskLayer:
             )
 
         # -------------------------------------------------------------------
-        # Check 5 — Per-trade hard cap safety net (RL-01): max 1.5% per trade
+        # Check 5 — Per-trade hard cap safety net (RL-01): max_position_risk_pct per trade
         #
         # effective_max_risk guarantees we cannot exceed this, but the explicit
         # check guards against floating-point drift and future edits to sizing.
@@ -227,7 +233,7 @@ class RiskLayer:
             )
 
         # -------------------------------------------------------------------
-        # Check 6 — Total open risk safety net (RL-02): max 6% across all trades
+        # Check 6 — Total open risk safety net (RL-02): max_open_risk_pct across all trades
         #
         # effective_max_risk (capped at remaining_room) makes this check
         # almost always a no-op.  Kept as a floating-point safety net.
@@ -394,6 +400,15 @@ class RiskLayer:
                 for p in open_positions
             ],
         }
+
+    def set_portfolio_value(self, value: float) -> None:
+        """Override the portfolio value used for sizing (Phase 1 stub).
+
+        The walk-forward runner calls this after every exit to roll realised
+        P&L into the next day's sizing base.  In Phase 2 this is superseded by
+        live IBKR net-liquidation queries in _get_portfolio_value().
+        """
+        self._portfolio_value_stub = value
 
     # -----------------------------------------------------------------------
     # Private helpers

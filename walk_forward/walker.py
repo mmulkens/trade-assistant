@@ -80,6 +80,16 @@ class DataFrameWalker:
         sliced = df[idx <= self._current_date]
         return sliced if len(sliced) > 0 else None
 
+    def get(self, ticker: str) -> Optional[pd.DataFrame]:
+        """Return the full pre-loaded DataFrame for a ticker (no date bound).
+
+        Unlike load(), this ignores current_date and returns the entire cached
+        history — used for eligibility checks and benchmark warm-up sizing where
+        the full series is wanted, not a simulation-bounded slice.  Returns None
+        if the ticker was not pre-loaded.
+        """
+        return self._store.get(ticker)
+
     @property
     def loaded_tickers(self) -> list[str]:
         """Tickers that were successfully pre-loaded (Parquet file existed)."""

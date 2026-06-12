@@ -353,7 +353,7 @@ from Strategy B's signal entirely.
 
 ---
 
-## 5. Next steps
+## 5. Next steps (post Run 3)
 
 - **Strategy A in isolation** — run `--strategies strategy_a` to establish a baseline for the
   EMA Pullback approach before combining strategies or adding a new one.
@@ -361,9 +361,277 @@ from Strategy B's signal entirely.
   for breakout trades so the structural stop can sit where it belongs.
 - **Secondary trend filter** — require S&P 500 above its 50 EMA (not just 200) to reduce
   exposure during the initial phase of corrections before the lagging regime filter catches up.
-- **Strategy C** — range-tightening / base-contraction before breakout.  Targets the same
-  breakout entry point but adds a setup-quality gate: the stock must have consolidated in a
-  narrow range for a minimum number of bars before the price expansion fires.
 - **Conviction rework** — the `near_52wk_high_pct` annotation is near-constant for breakouts.
   Consider replacing it with a combined RS + price-near-high signal, or removing it from
   Strategy B's output entirely and reserving it for Strategy A where it may be meaningful.
+
+---
+
+## 6. Strategies C and D — VCP Pre-Breakout and VCP Breakout
+
+### What was built
+
+Two new strategies were added to `signal_engine/`, specified in `signal_engine/strategy_cd_spec.md`.
+Both are built on top of the same four VCP setup-quality gates.
+
+**VCP Gate definitions:**
+| Gate | Indicator | Threshold (default) |
+|------|-----------|---------------------|
+| Structure compression | 5-day range / 20-day range | ≤ 0.40 |
+| Accumulation character | Volume on down-close days / total vol (20-bar) | ≤ 0.40 |
+| Volume dry-up | 5-bar avg vol / 50-bar avg vol | ≤ 0.80 |
+| RS line leadership | RS proximity to 52-week high + slope ≥ 0 | within 5% / non-negative |
+
+All four indicators (`structure_compression`, `down_vol_share`, `pivot_dryup_ratio`, `rs_line`)
+are pre-computed in `indicators.py` via the REGISTRY and passed to each strategy's `evaluate()`.
+
+**Strategy C — VCP Pre-Breakout (`strategy_c.py`):**
+Enters while price is still inside the base — within 5% below the 50-day highest high (pivot).
+Requires: MACD above zero and rising + all 4 VCP gates.
+Stop placed at structural swing low inside the base → tighter geometry than post-breakout entry.
+
+**Strategy D — VCP Breakout (`strategy_d.py`):**
+Same breakout trigger as Strategy B (close > 50-day high, freshness check, 1.5× volume) plus
+all 4 VCP gates.  MACD intentionally excluded — see below.  Every Strategy D signal is also a
+Strategy B signal; D and C are mutually exclusive on any given bar (C: below pivot, D: above).
+
+### Strategy C — isolated WF results
+
+Universe and period identical to prior runs.  Config: same as Run 3 (1.0% max risk, 10% hard cap, 28-day limit).
+
+| Metric | Value |
+|--------|-------|
+| Return | -0.92% |
+| Trades | 155 closed |
+| Win rate | ~46% |
+| Expectancy | **+0.037R** |
+| Notable outlier losses | PANW −3.19R, PSKY −2.14R (gap-downs overnight) |
+
+First strategy to achieve positive expectancy across the simulation period.  The pre-breakout
+entry geometry gives tighter stop placement, which is why even at a similar win rate the math
+turns marginally positive.  The negative return despite positive expectancy reflects modest
+capital deployment: 155 trades at 1% risk produces limited dollar gains when most trades run
+modestly.  The two large outlier losses are structural gap-down risk — entering inside a base
+and holding overnight exposes the position to gap-through-stop events that cannot be controlled.
+
+### Strategy D — bottleneck isolation experiments
+
+Starting point after implementing D with MACD (baseline matching Strategy B gates + VCP gates):
+**~15–16 trades**, expectancy +0.69R.  The question was: which gate is limiting trade count?
+
+Experiments run sequentially, one parameter change at a time:
+
+| Change | Trades | Δ trades | Expectancy | Notes |
+|--------|--------|----------|------------|-------|
+| Baseline (all gates default) | 15 | — | +0.69R | D with MACD, tight defaults |
+| `structure_compression_max: 0.40` | ~17 | +2 | similar | Modest lift |
+| `down_vol_share_max: 0.45` | ~18 | +1 | similar | Minor lift |
+| `vcp_proximity_pct: 7` | ~19 | +1 | similar | Minor lift |
+| MACD removed | ~16 | +1 | +0.731R | <0.04R change in expectancy |
+| `pivot_dryup_max: 0.70 → 0.80` | **26** | **+10** | **+0.731R** | **Dominant bottleneck** |
+
+Conclusion: the dry-up gate was blocking ~40% of valid setups.  Loosening it from 0.70 to 0.80
+(last 5-day avg must be < 80% of 50-day baseline rather than 70%) lifted trade count by 10 while
+holding expectancy constant.  All other gates combined added fewer trades than this single change.
+
+**MACD structural removal:** Removing MACD changed expectancy by less than 0.04R.  The four VCP
+gates already screen for momentum quality through RS slope and accumulation character.  MACD was
+blocking valid breakouts where the MACD line simply lagged the price expansion.  It was
+permanently removed from Strategy D's `required_indicators` and `evaluate()`.
+
+### Strategy D — final configuration run
+
+User manually set the following in `config.yaml` before the final run:
+
+```
+max_position_risk_pct: 1.5   (up from 1.0%)
+max_open_risk_pct: 6.0       (down from 8.0% — forces higher quality, fewer simultaneous trades)
+stop_hard_cap_pct: 15.0      (up from 10.0% — gives structural stops more room)
+structure_compression_max: 0.4
+pivot_dryup_bars: 3          (note: REGISTRY still hardcodes rolling(5) — no effect yet)
+pivot_dryup_max: 0.80
+```
+
+| Metric | Value |
+|--------|-------|
+| Return | **+29.30%** ($129,296 from $100k) |
+| Trades | 26 closed |
+| Win rate | 53.8% (14W / 12L) |
+| Avg win R | +2.31R |
+| Avg loss R | −1.22R |
+| Expectancy | **+0.680R** |
+| stop_hit | 12 (46.2%) |
+| trail_stop | 14 (53.8%) |
+
+**Top 10 winners:**
+
+| Ticker | Entry | Exit | NetPnL | R | Exit type |
+|--------|-------|------|--------|---|-----------|
+| GE | 2023-12-01 | 2024-04-02 | +$13,199 | +8.71R | trail_stop |
+| OKE | 2024-08-30 | 2024-11-25 | +$10,049 | +5.45R | trail_stop |
+| ANET | 2021-10-27 | 2021-12-02 | +$4,017 | +2.68R | trail_stop |
+| IP | 2024-05-24 | 2024-12-09 | +$3,678 | +1.99R | trail_stop |
+| RCL | 2023-05-18 | 2023-08-11 | +$3,527 | +2.38R | trail_stop |
+| APH | 2023-12-01 | 2024-01-02 | +$3,234 | +2.13R | trail_stop |
+| KKR | 2023-11-30 | 2024-02-21 | +$2,929 | +1.94R | trail_stop |
+| EXR | 2021-10-29 | 2022-01-03 | +$2,845 | +1.90R | trail_stop |
+| AXP | 2024-03-01 | 2024-05-23 | +$2,425 | +1.51R | trail_stop |
+| FICO | 2024-07-10 | 2024-08-27 | +$1,664 | +0.95R | trail_stop |
+
+**Bottom 10 losers (all stop_hit):**
+
+| Ticker | Entry | Exit | NetPnL | R | Note |
+|--------|-------|------|--------|---|------|
+| CME | 2025-06-02 | 2025-06-06 | −$2,195 | −1.13R | standard stop |
+| SW | 2024-05-24 | 2024-06-14 | −$2,152 | −2.33R | outlier gap |
+| GDDY | 2024-09-03 | 2024-09-03 | −$2,118 | −1.15R | same-day gap |
+| ECL | 2024-09-03 | 2024-12-18 | −$2,080 | −1.13R | standard stop |
+| ALL | 2024-11-22 | 2024-12-18 | −$2,015 | −1.12R | standard stop |
+| CTAS | 2022-12-01 | 2023-01-05 | −$1,782 | −1.13R | standard stop |
+| NDAQ | 2022-12-01 | 2022-12-09 | −$1,750 | −1.11R | standard stop |
+| AIG | 2022-12-01 | 2023-02-02 | −$1,729 | −1.10R | standard stop |
+| GIS | 2022-12-01 | 2023-01-19 | −$1,695 | −1.08R | standard stop |
+| ARES | 2021-11-18 | 2021-11-24 | −$1,690 | −1.13R | standard stop |
+
+### Key findings from Strategy D
+
+**Positive expectancy with high R/R asymmetry.** The 53.8% win rate combined with +2.31R average
+wins and −1.22R average losses gives +0.680R expectancy — meaningful edge. The raised hard cap
+(15%) is working: stop_hit is now only 46.2% of exits (vs 56–60% in Strategy B runs), meaning
+more trades are running to trail_stop territory.
+
+**GE alone contributed $13k of $29k total return.** The two best trades (GE, OKE) generated
+$23k. This concentration risk is inherent to a low-trade-count strategy: 26 trades over 4 years
+means the portfolio relies on a small number of multi-R winners. Expectancy is valid but
+variance is high.
+
+**Losses are tight.** Eight of the bottom 10 losses are in the −1.07R to −1.15R band — the stop
+mechanic is consistent. SW (−2.33R) and GDDY (−1.15R same-day) are gap events. No ROL-style
+blow-up visible in this run — the VCP gates appear to filter out the late-stage extended setups
+that caused the largest Strategy B losses.
+
+**SW is the only multi-R loss (−2.33R, 3-week hold).** Not a gap-down. The stop was set
+correctly; the stock declined through it over multiple sessions. May represent a VCP failure
+pattern (base broke down instead of breaking out). Acceptable in isolation.
+
+**`pivot_dryup_bars: 3` has no effect yet.** The REGISTRY lambda still hardcodes `rolling(5)`.
+The config param is documented but not wired. This is the next precision improvement available
+without changing strategy logic.
+
+### Comparison: Strategy D vs Strategy B (Run 3)
+
+| Metric | Strategy B Run 3 | Strategy D Final |
+|--------|-----------------|------------------|
+| Return | −8.3% | **+29.3%** |
+| Trades | 227 | 26 |
+| Win rate | 41.2% | **53.8%** |
+| Avg win R | +1.53R | **+2.31R** |
+| Avg loss R | −1.12R | −1.22R |
+| Expectancy | −0.027R | **+0.680R** |
+| stop_hit % | 56.9% | **46.2%** |
+
+Strategy D is the superior configuration by every metric except trade count.  The VCP gates
+act as a powerful quality filter — they cut 89% of signals (B fires on 227, D on 26) but the
+remaining 26 achieve genuine edge.  The tradeoff is concentration risk and low frequency.
+
+### Strategy D — run 2 (loosened gates, wider open risk)
+
+User config changes from prior run:
+
+```
+max_position_risk_pct: 1.25   (down from 1.5%)
+max_open_risk_pct: 10.0       (up from 6.0% — allows more concurrent positions)
+stop_atr_multiplier: 2.0      (down from 2.5 — tighter ATR floor, less stop-capping)
+stop_hard_cap_pct: 12.0       (down from 15.0%)
+pivot_dryup_max: 0.85         (up from 0.80 — looser gate, more setups qualify)
+down_vol_share_max: 0.45      (up from 0.40 — looser accumulation gate)
+```
+
+| Metric | Run 1 (prev) | Run 2 (this) | Change |
+|--------|-------------|--------------|--------|
+| Return | +29.3% | **+38.2%** | +8.9pp |
+| Trades | 26 | **47** | +21 |
+| Win rate | 53.8% | 46.8% | −7pp |
+| Avg win R | +2.31R | **+2.61R** | +0.30R |
+| Avg loss R | −1.22R | **−1.17R** | +0.05R |
+| Expectancy | +0.680R | **+0.600R** | −0.08R |
+| stop_hit % | 46.2% | 53.2% | +7pp |
+| trail_stop % | 53.8% | 46.8% | −7pp |
+
+**Top 10 winners:**
+
+| Ticker | Entry | Exit | NetPnL | R | Exit type |
+|--------|-------|------|--------|---|-----------|
+| VRT | 2023-05-23 | 2023-09-26 | +$12,974 | +11.23R | trail_stop |
+| GE | 2023-12-01 | 2024-04-02 | +$11,620 | +8.71R | trail_stop |
+| OKE | 2024-08-30 | 2024-11-25 | +$8,864 | +5.45R | trail_stop |
+| ECL | 2023-12-01 | 2024-04-04 | +$4,860 | +3.66R | trail_stop |
+| IP | 2024-05-24 | 2024-12-09 | +$4,023 | +2.43R | trail_stop |
+| PKG | 2024-09-03 | 2024-12-09 | +$3,630 | +2.24R | trail_stop |
+| APH | 2023-12-01 | 2024-01-02 | +$3,567 | +2.67R | trail_stop |
+| ANET | 2021-10-27 | 2021-12-02 | +$3,344 | +2.68R | trail_stop |
+| TKO | 2024-12-06 | 2025-02-19 | +$2,802 | +1.68R | trail_stop |
+| RCL | 2023-05-18 | 2023-08-11 | +$2,755 | +2.38R | trail_stop |
+
+**Bottom 10 losers (all stop_hit):**
+
+| Ticker | Entry | Exit | NetPnL | R | Note |
+|--------|-------|------|--------|---|------|
+| NTRS | 2024-11-26 | 2024-12-11 | −$1,925 | −1.16R | standard stop |
+| SW | 2024-05-24 | 2024-06-14 | −$1,920 | −2.33R | outlier (same trade as Run 1) |
+| CME | 2025-06-02 | 2025-06-06 | −$1,908 | −1.13R | standard stop |
+| GDDY | 2024-09-03 | 2024-09-03 | −$1,902 | −1.17R | same-day gap |
+| PM | 2025-06-02 | 2025-07-22 | −$1,869 | −1.10R | standard stop |
+| ECL | 2024-09-03 | 2024-12-18 | −$1,835 | −1.13R | standard stop |
+| PEG | 2024-11-26 | 2024-12-10 | −$1,821 | −1.09R | standard stop |
+| GRMN | 2024-09-03 | 2024-09-13 | −$1,813 | −1.12R | standard stop |
+| TT | 2024-09-03 | 2024-09-05 | −$1,806 | −1.12R | standard stop |
+| PHM | 2024-05-16 | 2024-06-07 | −$1,762 | −1.08R | standard stop |
+
+### Key findings from Run 2
+
+**User's 40–50 trade target achieved.** 47 closed trades vs 26 in Run 1. The looser
+`pivot_dryup_max` (0.85) and `down_vol_share_max` (0.45) gates, plus the wider `max_open_risk`
+(10%), unlocked 21 additional trades.
+
+**Expectancy dipped but held above 0.5R.** +0.600R (vs +0.680R) — the additional trades are
+slightly lower quality on average, which is expected when loosening gates.  The avg win R
+*improved* (+2.61R vs +2.31R) because more concurrent positions means more multi-R winners
+running simultaneously.  The tradeoff is a higher stop_hit rate (53.2% vs 46.2%).
+
+**VRT is the new standout (+11.23R).** The loosened dry-up gate unlocked this trade (VRT was
+filtered out in Run 1).  Together with GE and OKE, the top three trades alone contributed
+$33k of the $38k total return — concentration risk remains the dominant feature of this strategy.
+
+**SW is a recurring structural loss (−2.33R, both runs).** The same trade appears in both
+runs — the VCP gates pass this setup every time, and it then fails in a slow grind-down rather
+than a clean stop-hit.  This is the only multi-R loss in both runs and worth investigating
+as a VCP failure pattern (base collapses rather than resolves).
+
+**ECL fires twice in the same sim window.** ECL enters in Dec 2023 (+3.66R winner) and again
+in Sep 2024 (−1.13R loser) — two separate VCP setups on the same ticker, 9 months apart.
+Both passes all gates.  The first succeeded; the second failed.  This is normal and expected
+behaviour — there is no deduplication across separate setup windows.
+
+**Sep 2024 cluster in losers.** GDDY, ECL, GRMN, TT all entered on 2024-09-03 and lost.
+This suggests a broad market pullback in early September 2024 caught multiple simultaneous
+positions — a correlation risk that emerges when `max_open_risk` is widened.  With 10% open
+risk, the system can hold 6–8 positions concurrently, and a sector rotation can hit several
+at once.
+
+---
+
+## 7. Next steps
+
+- **Wire `pivot_dryup_bars` to the REGISTRY lambda** — currently the param is in config but
+  the `pivot_dryup_ratio` indicator always uses `rolling(5)`. Wiring it to use `pivot_dryup_bars`
+  (now set to 3) may unlock additional quality setups.
+- **Strategy A in isolation** — run `--strategies strategy_a` to establish the EMA Pullback
+  baseline before combining with C/D.
+- **Combined C+D run** — test how pre-breakout (C) and breakout (D) signals interact in
+  practice, particularly whether C positions overlap with subsequent D signals on the same ticker.
+- **Trade frequency vs quality tradeoff** — 26 trades over 4 years is too sparse for statistical
+  confidence. Explore loosening one gate at a time to reach 40–50 trades while preserving
+  expectancy above 0.5R.
+- **Conviction rework** — `near_52wk_high_pct` is near-constant for breakout strategies.
+  Consider replacing with a meaningful quality indicator or removing from Strategy B/D output.

@@ -142,18 +142,17 @@ class StrategyD:
         # ---------------------------------------------------------------
         # Condition 3 — Structure compression (VCP Gate 1)
         #
-        # Identical to Strategy C condition 2.
-        # Evaluates the bars preceding the breakout (iloc[-1] of the Series
-        # represents the rolling window ending on the current bar, which
-        # includes the breakout bar itself).  This is correct: the 5-day /
-        # 20-day range ratio on the breakout bar is the range of the
-        # terminal base, not the explosive breakout day.
+        # Uses iloc[-2] to exclude the breakout bar itself, matching the
+        # dry-up gate (Condition 5).  The VCP gates describe the tightness of
+        # the base *preceding* the breakout; the explosive breakout bar expands
+        # the short-window range and would inflate the compression ratio, so it
+        # is excluded from both volatility gates for consistency.
         # ---------------------------------------------------------------
         sc_series = indicators.get("structure_compression")
-        if sc_series is None or len(sc_series) < 1:
+        if sc_series is None or len(sc_series) < 2:
             return False, "strategy_d:structure_data_missing"
 
-        sc_val = float(sc_series.iloc[-1])
+        sc_val = float(sc_series.iloc[-2])   # exclude breakout bar
         if pd.isna(sc_val):
             return False, "strategy_d:structure_nan"
         if sc_val > self._compression_max:
@@ -194,26 +193,35 @@ class StrategyD:
         # ---------------------------------------------------------------
         # Condition 6 — RS line leadership (VCP Gate 4)
         #
-        # Identical to Strategy C condition 5: RS proximity to 52-week high
-        # AND non-negative slope over rs_slope_bars bars.
+        # Evaluated as of D-1 (the breakout bar excluded), matching the other
+        # base-quality gates above.  Leadership must be established *before* the
+        # breakout: including the breakout bar would let its own pop in the
+        # stock/benchmark ratio inflate both the 52-week proximity and the slope,
+        # so the gate could be satisfied by the breakout instead of confirming
+        # pre-breakout leadership (the "RS line leading price" concept).
+        #
+        # Strategy C, being pre-breakout, evaluates the same check on iloc[-1]
+        # because there its current bar is part of the base, not a breakout.
         # ---------------------------------------------------------------
         rs_series = indicators.get("rs_line")
-        if rs_series is None or len(rs_series) < self._rs_slope_bars + 1:
+        if rs_series is None or len(rs_series) < self._rs_slope_bars + 2:
             return False, "strategy_d:rs_line_missing"
 
-        rs_today = float(rs_series.iloc[-1])
-        if pd.isna(rs_today):
+        rs_prior = rs_series.iloc[:-1]   # drop the breakout bar; evaluate as of D-1
+
+        rs_ref = float(rs_prior.iloc[-1])
+        if pd.isna(rs_ref):
             return False, "strategy_d:rs_line_nan"
 
-        bars_for_52wk = min(252, len(rs_series))
-        rs_52wk_high  = float(rs_series.iloc[-bars_for_52wk:].max())
+        bars_for_52wk = min(252, len(rs_prior))
+        rs_52wk_high  = float(rs_prior.iloc[-bars_for_52wk:].max())
         threshold     = rs_52wk_high * (1 - self._rs_high_pct / 100)
-        if rs_today < threshold:
-            pct_below = round((rs_52wk_high - rs_today) / rs_52wk_high * 100, 1)
+        if rs_ref < threshold:
+            pct_below = round((rs_52wk_high - rs_ref) / rs_52wk_high * 100, 1)
             return False, f"strategy_d:rs_line_weak_{pct_below}pct_below_peak"
 
-        rs_n_bars_ago = float(rs_series.iloc[-(self._rs_slope_bars + 1)])
-        if pd.isna(rs_n_bars_ago) or rs_today < rs_n_bars_ago:
+        rs_n_bars_ago = float(rs_prior.iloc[-(self._rs_slope_bars + 1)])
+        if pd.isna(rs_n_bars_ago) or rs_ref < rs_n_bars_ago:
             return False, "strategy_d:rs_slope_negative"
 
         return True, ""

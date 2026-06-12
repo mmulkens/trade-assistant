@@ -1,0 +1,106 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © mmulkens
+
+//@version=6
+indicator("VCP Tightness Indicator", overlay=false)
+
+// ==========================
+// 🔧 INPUTS
+// ==========================
+lenNorm     = input.int(100, "Normalization Length")
+lenATR      = input.int(20, "ATR Length")
+lenSmooth   = input.int(5, "Smoothing Length")
+lenShort    = input.int(5, "Short Range (VCP)")
+lenLong     = input.int(20, "Long Range (VCP)")
+
+weightStruct = input.float(2.0, "Weight Structure Compression", step=0.5)
+
+// ==========================
+// 📐 CORE CALCULATIONS
+// ==========================
+
+// Range & ATR
+rnge     = high - low
+avgRange = ta.sma(rnge, lenLong)
+
+atr      = ta.atr(lenATR)
+atrAvg   = ta.sma(atr, lenLong)
+
+// Compression ratios
+rangeCompression = rnge / avgRange
+atrCompression   = atr / atrAvg
+
+rangeShort = ta.highest(high, lenShort) - ta.lowest(low, lenShort)
+rangeLong  = ta.highest(high, lenLong) - ta.lowest(low, lenLong)
+
+structureCompression = rangeShort / rangeLong
+
+// ==========================
+// 🔄 NORMALIZATION FUNCTION
+// ==========================
+normalize(src, length) =>
+    minVal = ta.lowest(src, length)
+    maxVal = ta.highest(src, length)
+    maxVal != minVal ? (src - minVal) / (maxVal - minVal) : 0.0
+
+// Normalize
+rangeComp_n  = normalize(rangeCompression, lenNorm)
+atrComp_n    = normalize(atrCompression, lenNorm)
+atr_n        = normalize(atr, lenNorm)
+structComp_n = normalize(structureCompression, lenNorm)
+
+// Invert (tight = high score)
+tight_range  = 1 - rangeComp_n
+tight_atr  = 1 - atrComp_n
+tight_struct = 1 - structComp_n
+
+// ==========================
+// 🎯 FINAL SCORE
+// ==========================
+tightness_raw = (tight_range + tight_atr + weightStruct * tight_struct) / (2 + weightStruct)
+tightness     = ta.ema(tightness_raw, lenSmooth)
+
+// tightnezz_raw = (rangeCompression + atrCompression + weightStruct * structureCompression) / (2 + weightStruct)
+// tightnezz     = 1-ta.ema(normalize(tightnezz_raw, 2*lenNorm), lenSmooth)
+
+// ==========================
+// 🎨 VISUALIZATION
+// ==========================
+
+// Zones
+tightHigh = 0.7
+tightMid  = 0.5
+
+colorTight =
+     tightness > tightHigh ? color.lime :
+     tightness > tightMid  ? color.orange :
+                             color.red
+
+plot(tightness, color=colorTight, linewidth=3, title="Tightness Score", offset = 1)
+// plot(tightnezz, color=color.black, linewidth=3, title="Tightness Score")
+
+
+// Threshold lines
+hline(tightHigh, "High Tightness", color=color.new(color.green, 60))
+hline(tightMid,  "Medium Tightness", color=color.new(color.orange, 60))
+
+// ==========================
+// 🚨 ALERT CONDITIONS
+// ==========================
+
+// Tightness rising (early signal)
+tightening = ta.rising(tightness, 3)
+
+// High tightness zone
+readyZone = tightness > tightHigh
+
+alertcondition(tightening, title="Tightening Increasing", message="VCP tightening increasing")
+alertcondition(readyZone, title="High Tightness Zone", message="VCP tightness high - potential setup")
+
+// ==========================
+// 📊 DEBUG (OPTIONAL)
+// ==========================
+// Uncomment if needed
+plot(ta.ema(tight_range, lenSmooth), color=color.rgb(4, 0, 255, 50), linestyle = plot.linestyle_dotted, title = "Range compression")
+plot(ta.ema(tight_atr, lenSmooth), color=color.rgb(89, 0, 255, 50), linestyle = plot.linestyle_dotted, title = "ATR compression")
+plot(ta.ema(tight_struct, lenSmooth), color=color.rgb(225, 0, 255, 50), linestyle = plot.linestyle_dotted, title = "Structure compression")

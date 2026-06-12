@@ -221,8 +221,8 @@ class SimPositionManager:
     ) -> ExitResult:
         """Compute round-trip P&L and return a closed ExitResult."""
         gross_pnl        = round((exit_price - entry_price) * shares, 4)
-        entry_commission = round(entry_price * shares * self._tob_pct / 100, 4)
-        exit_commission  = round(exit_price  * shares * self._tob_pct / 100, 4)
+        entry_commission = pm.tob_commission(entry_price, shares, self._tob_pct)
+        exit_commission  = pm.tob_commission(exit_price, shares, self._tob_pct)
         net_pnl          = round(gross_pnl - entry_commission - exit_commission, 4)
         return ExitResult(
             closed=True,

@@ -1,0 +1,122 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © mmulkens
+
+//@version=6
+indicator("VCP Volume Contraction", overlay=false)
+
+// ==========================
+// 🔧 INPUTS
+// ==========================
+lenVol      = input.int(50, "Volume MA Length")
+lookback    = input.int(20, "Lookback Period")
+recentBars  = input.int(3,  "Recent Bars (Dry-up)")
+lenSmooth   = input.int(5, "Smoothing Length")
+
+// ==========================
+// 📊 BASE CALCULATIONS
+// ==========================
+volMA = ta.sma(volume, lenVol)
+
+// Up / Down day
+isUp   = close > open
+isDown = close < open
+
+// High volume condition
+highVol = volume > volMA
+
+// ==========================
+// 🔹 1. DOWN VOLUME PRESSURE
+// ==========================
+
+// Count high-volume down vs up days
+downVolCount = 0
+upVolCount   = 0
+
+for i = 0 to lookback - 1
+    downVolCount += (volume[i] > volMA[i] and close[i] < open[i]) ? 1 : 0
+    upVolCount   += (volume[i] > volMA[i] and close[i] > open[i]) ? 1 : 0
+
+totalVolEvents = downVolCount + upVolCount
+
+downPressure = totalVolEvents > 0 ? downVolCount / totalVolEvents : 0.5
+
+// invert: less down pressure = better
+scoreDownPressure = 1 - downPressure
+
+// ==========================
+// 🔹 2. VOLUME VS AVERAGE
+// ==========================
+
+volRatio = volume / volMA
+
+// normalize
+normalize(src, length) =>
+    minVal = ta.lowest(src, length)
+    maxVal = ta.highest(src, length)
+    maxVal != minVal ? (src - minVal) / (maxVal - minVal) : 0.0
+
+volRatio_trend = ta.ema(volRatio, lookback/2)
+volRatio_n = normalize(volRatio_trend, lookback)
+// volRatio_n = normalize(volRatio, lookback)
+
+// invert: lower volume = better
+scoreVolLevel = 1 - volRatio_n
+
+// ==========================
+// 🔹 3. DRY-UP NEAR PIVOT
+// ==========================
+
+// average volume last few bars vs normal
+recentVol = ta.sma(volume, recentBars)
+dryRatio  = recentVol / volMA
+
+dryRatio_n = normalize(dryRatio, lookback)
+
+// invert
+scoreDryUp = 1 - dryRatio_n
+
+// ==========================
+// 🎯 FINAL VOLUME SCORE
+// ==========================
+
+volumeScore_raw = (scoreDownPressure + scoreVolLevel + scoreDryUp) / 3
+
+// smooth
+volumeScore = ta.ema(volumeScore_raw, lenSmooth)
+
+// ==========================
+// 🎨 VISUALS
+// ==========================
+
+highZone = 0.7
+midZone  = 0.5
+
+colorVol =
+     volumeScore > highZone ? color.lime :
+     volumeScore > midZone  ? color.orange :
+                              color.red
+
+plot(volumeScore, color=colorVol, linewidth=3, title="Volume Contraction Score")
+
+hline(highZone, "High", color=color.new(color.green, 60))
+hline(midZone,  "Mid",  color=color.new(color.orange, 60))
+
+// ==========================
+// 🚨 ALERTS
+// ==========================
+
+drying = ta.rising(volumeScore, 3)
+highQuality = volumeScore > highZone
+
+alertcondition(drying, title="Volume Drying Increasing", message="Volume contraction improving")
+alertcondition(highQuality, title="Strong Volume Contraction", message="Volume drying strong - VCP candidate")
+
+// ==========================
+// 🧪 DEBUG (optional)
+// ==========================
+plot(ta.ema(scoreDownPressure, lenSmooth), color=color.rgb(4, 0, 255, 50), linestyle = plot.linestyle_dotted, title = "Low down pressure")
+plot(ta.ema(scoreVolLevel, lenSmooth), color=color.rgb(89, 0, 255, 50), linestyle = plot.linestyle_dotted, title = "Volume level vs. MA")
+plot(ta.ema(scoreDryUp, lenSmooth), color=color.rgb(225, 0, 255, 50), linestyle = plot.linestyle_dotted, title = "Pivot dry-up")
+// plot(scoreDownPressure, color=color.blue, linestyle = plot.linestyle_dotted)
+// plot(scoreVolLevel, color=color.purple, linestyle = plot.linestyle_dotted)
+// plot(scoreDryUp, color=color.green, linestyle = plot.linestyle_dotted)

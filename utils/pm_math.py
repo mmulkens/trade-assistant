@@ -36,6 +36,18 @@ def cost_floor(entry_price: float, shares: int, tob_pct: float) -> float:
     return round(entry_price * (1.0 + 2.0 * tob_pct / 100.0), 4)
 
 
+def tob_commission(price: float, shares: int, tob_pct: float) -> float:
+    """Belgian TOB charge for a single transaction leg.
+
+        commission = price × shares × tob_pct / 100
+
+    TOB applies to both the entry and the exit leg, so a round trip pays this
+    twice (once at each price).  Shared by the walk-forward runner (entry leg)
+    and sim_pm (both legs at exit) so the formula lives in exactly one place.
+    """
+    return round(price * shares * tob_pct / 100.0, 4)
+
+
 def classify_volatility_bucket(
     atr_pct: float,
     low_threshold_pct: float,

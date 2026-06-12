@@ -45,6 +45,7 @@ from risk_layer import state as rl_state
 from position_manager import state as pm_state
 from signal_engine.engine import SignalEngine
 from signal_engine import indicators as ind
+from utils import pm_math as pm
 
 from . import storage
 from .walker import DataFrameWalker
@@ -117,7 +118,7 @@ class WalkForwardRunner:
         })
 
         # --- Determine simulation dates (benchmark-driven) ---
-        bench_full = walker._store.get(self._benchmark)
+        bench_full = walker.get(self._benchmark)
         if bench_full is None:
             raise RuntimeError(f"Benchmark {self._benchmark!r} not in walker cache")
 
@@ -263,7 +264,7 @@ class WalkForwardRunner:
                 if fill_price is None:
                     continue
 
-                entry_commission = round(fill_price * decision.shares * tob_pct / 100, 4)
+                entry_commission = pm.tob_commission(fill_price, decision.shares, tob_pct)
 
                 risk_layer.open_position(
                     decision=decision,
@@ -357,7 +358,7 @@ class WalkForwardRunner:
 
                     portfolio_value += result.net_pnl
                     wf_config["risk"]["portfolio_value_stub"] = portfolio_value
-                    risk_layer._portfolio_value_stub = portfolio_value
+                    risk_layer.set_portfolio_value(portfolio_value)
 
                     logger.info({
                         "event": "wf_exit",
@@ -426,7 +427,7 @@ class WalkForwardRunner:
         fetcher was run with history_days matching min_ticker_days, so if the
         file exists it has sufficient history by construction.
         """
-        return [t for t in tickers if walker._store.get(t) is not None]
+        return [t for t in tickers if walker.get(t) is not None]
 
     @staticmethod
     def _count_trading_days(
@@ -434,6 +435,16 @@ class WalkForwardRunner:
         current_date: pd.Timestamp,
         sim_dates: list[pd.Timestamp],
     ) -> int:
-        """Count trading sessions between the position's entry date and current_date."""
-        entry_ts = pd.Timestamp(position["opened_at"][:10])
+        """Count trading sessions between the position's entry date and current_date.
+
+        Uses fill_timestamp (the simulated entry date the runner stamps on every
+        fill) rather than opened_at, which add_position() sets to the real
+        wall-clock time. In a walk-forward run opened_at is always the present
+        day while sim_dates are historical, so reading it would make every
+        position appear to have entered "today", yield trading_days=0, and
+        permanently disable the time-exit gate. fill_timestamp is the correct
+        sim date; opened_at is kept only as a fallback for live-mode rows.
+        """
+        entry_raw = position.get("fill_timestamp") or position["opened_at"]
+        entry_ts = pd.Timestamp(entry_raw[:10])
         return sum(1 for d in sim_dates if entry_ts <= d <= current_date)

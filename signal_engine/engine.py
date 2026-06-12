@@ -195,13 +195,25 @@ class SignalEngine:
                     "available": sorted(_STRATEGY_MODULES.keys()),
                 })
 
+        # MACD periods — threaded into the registry via prepare() so config is
+        # the single source of truth (the registry lambdas no longer hardcode them).
+        self._macd_fast: int = se.get("macd_fast", 12)
+        self._macd_slow: int = se.get("macd_slow", 26)
+        self._macd_signal: int = se.get("macd_signal_period", 9)
+
+        # Breakout pivot window — threaded into the high_50d indicator so changing
+        # breakout_period moves the pivot window in lock-step with the strategies.
+        self._breakout_period: int = se.get("breakout_period", 50)
+
         # Minimum bars required before any indicator or strategy produces a reliable result
         strat_min = max((s.min_bars_required for _, s in self._strategies), default=0)
-        macd_slow: int = se.get("macd_slow", 26)
-        macd_signal_period: int = se.get("macd_signal_period", 9)
         self._min_bars: int = max(
-            macd_slow + macd_signal_period + 10,   # MACD warm-up
-            100 + 10,                               # EMA100 warm-up
+            self._macd_slow + self._macd_signal + 10,   # MACD warm-up
+            200 + 10,                                    # EMA200 warm-up — longest EMA in the
+                                                         # Guard A chain (21>50>100>200); a
+                                                         # barely-converged EMA200 would let
+                                                         # short-history tickers pass on an
+                                                         # unreliable trend stack.
             self._swing_low_period,
             strat_min,
         )
@@ -259,6 +271,12 @@ class SignalEngine:
                 kwargs: dict = {}
                 if name == "rs_line":
                     kwargs["benchmark_df"] = benchmark_df
+                elif name == "high_50d":
+                    kwargs["period"] = self._breakout_period
+                elif name in ("macd_line", "macd_signal", "macd_hist"):
+                    kwargs["fast"] = self._macd_fast
+                    kwargs["slow"] = self._macd_slow
+                    kwargs["signal_period"] = self._macd_signal
                 elif name == "structure_compression":
                     kwargs["short_bars"] = self._structure_short_bars
                     kwargs["long_bars"] = self._structure_long_bars
@@ -573,36 +591,16 @@ class SignalEngine:
         # --- RS line (annotation + Strategy B/C/D filter) ---
         # The rs_value on the Signal is always the raw ratio at signal time.
         # Strategy B/C/D evaluate() enforce the RS filter before we get here.
-        rs_val: Optional[float] = None
         rs_series = indicators.get("rs_line")
-        if rs_series is not None and len(rs_series) > 0:
-            last_rs = rs_series.iloc[-1]
-            rs_val = round(float(last_rs), 6) if not pd.isna(last_rs) else None
+        rs_val = self._last_valid(rs_series, 6)
 
         # --- VCP diagnostic fields (SE-38 / SE-39) ---
         # Computed on every signal whenever the VCP indicators were pre-computed.
         # This includes Strategy B-only signals so that gate value distributions
         # can be calibrated against known trade outcomes (SE-39).
-        sc_ratio: Optional[float] = None
-        sc_s = indicators.get("structure_compression")
-        if sc_s is not None and len(sc_s) >= 1:
-            v = float(sc_s.iloc[-1])
-            if not pd.isna(v):
-                sc_ratio = round(v, 4)
-
-        dvs_val: Optional[float] = None
-        dvs_s = indicators.get("down_vol_share")
-        if dvs_s is not None and len(dvs_s) >= 1:
-            v = float(dvs_s.iloc[-1])
-            if not pd.isna(v):
-                dvs_val = round(v, 4)
-
-        pdr_val: Optional[float] = None
-        pdr_s = indicators.get("pivot_dryup_ratio")
-        if pdr_s is not None and len(pdr_s) >= 1:
-            v = float(pdr_s.iloc[-1])
-            if not pd.isna(v):
-                pdr_val = round(v, 4)
+        sc_ratio = self._last_valid(indicators.get("structure_compression"), 4)
+        dvs_val  = self._last_valid(indicators.get("down_vol_share"), 4)
+        pdr_val  = self._last_valid(indicators.get("pivot_dryup_ratio"), 4)
 
         rs_prox: Optional[float] = None
         rs_slope: Optional[float] = None
@@ -679,6 +677,19 @@ class SignalEngine:
             "vcp_rs_slope": rs_slope,
         })
         return signal
+
+    @staticmethod
+    def _last_valid(series: Optional[pd.Series], ndigits: int) -> Optional[float]:
+        """Return the rounded last value of a series, or None if absent/empty/NaN.
+
+        Used to extract annotation values (rs_value, VCP diagnostics) uniformly:
+        an indicator that was not pre-computed (None), has no rows, or whose
+        latest reading is NaN all collapse to None on the Signal.
+        """
+        if series is None or len(series) == 0:
+            return None
+        v = float(series.iloc[-1])
+        return None if pd.isna(v) else round(v, ndigits)
 
     def _classify_liquidity(self, df: pd.DataFrame) -> str:
         """Return 'liquid' or 'thin' based on average daily price×volume turnover."""
