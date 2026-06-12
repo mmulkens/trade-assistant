@@ -100,6 +100,13 @@ class StrategyC:
         if len(df) < self.min_bars_required:
             return False, "strategy_c:insufficient_data"
 
+        e21  = float(indicators["ema_21"].iloc[-1])
+        e50  = float(indicators["ema_50"].iloc[-1])
+        e100 = float(indicators["ema_100"].iloc[-1])
+        e200 = float(indicators["ema_200"].iloc[-1])
+        if not (e21 > e50 > e100 > e200):
+            return False, "strategy_c:ema_chain_not_aligned"
+
         # ---------------------------------------------------------------
         # Condition 1 — MACD line above zero and rising
         #

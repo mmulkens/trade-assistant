@@ -140,8 +140,6 @@ class SignalEngine:
         self._cache = cache        # walker in WF mode; real cache in live mode
         se = config["signal_engine"]
 
-        # General trend filter parameters (applied before any strategy is evaluated)
-        # Guard A: EMA chain — EMA21 > EMA50 > EMA100 > EMA200
         # Guard B: freefall rejection — price must not be >X% below its N-day high
         self._drawdown_guard_pct: float = se.get("trend_drawdown_guard_pct", 30.0)
         self._drawdown_period: int = se.get("trend_drawdown_period", 20)
@@ -151,9 +149,8 @@ class SignalEngine:
         self._stop_atr_mult: float = se.get("stop_atr_multiplier", 1.5)
         self._stop_hard_cap_pct: float = se.get("stop_hard_cap_pct", 8.0)
 
-        # Target and conviction parameters
         self._min_rr: float = se.get("min_rr_ratio", 2.0)
-        self._near_52wk_pct: float = se["near_52wk_high_pct"]
+        self._near_52wk_pct: float = se.get("near_52wk_high_pct", 5.0)
 
         # Liquidity classification
         self._liq_min_turnover: float = se.get("liquidity_min_turnover", 1_000_000)
@@ -463,23 +460,6 @@ class SignalEngine:
         to avoid serialising hundreds of thousands of skip events to disk.
         """
 
-        # --- General trend filters (guard all strategies) ---
-        # Guard A: EMA chain must be in full bullish order.
-        # Applies to breakouts too — a stock breaking out of a downtrend on a
-        # single bar while EMAs are still bearish is not the setup we want.
-        e21  = float(indicators["ema_21"].iloc[-1])
-        e50  = float(indicators["ema_50"].iloc[-1])
-        e100 = float(indicators["ema_100"].iloc[-1])
-        e200 = float(indicators["ema_200"].iloc[-1])
-        if not (e21 > e50 > e100 > e200):
-            if verbose:
-                self._logger.debug({
-                    "event": "signal_skipped",
-                    "ticker": ticker,
-                    "reason": "trend_filter:ema_chain_not_aligned",
-                })
-            return None
-
         close = float(df["close"].iloc[-1])
 
         # Guard B: reject freefalls before lagging EMAs have adjusted.
@@ -577,13 +557,17 @@ class SignalEngine:
         target = round(entry + self._min_rr * risk, 4)
 
         # --- Conviction annotation ---
-        # Elevated when both strategies fire simultaneously, or price is
-        # within near_52wk_high_pct% of its 52-week high (leadership stock).
+        # Elevated only when A+B fire together — a pullback into the EMA21
+        # that coincides with a 50-day breakout, two independent confirmations.
+        # Each strategy manages its own EMA and quality gates; conviction is the
+        # one cross-strategy signal that requires the engine's combined view.
+        # near_52wk_high is kept as a diagnostic field on Signal but no longer
+        # drives conviction (it was inverse-predictive for breakout strategies).
         bars_for_52wk = min(252, len(df))
-        near_52wk  = close >= float(df["high"].iloc[-bars_for_52wk:].max()) * (
+        near_52wk = close >= float(df["high"].iloc[-bars_for_52wk:].max()) * (
             1 - self._near_52wk_pct / 100
         )
-        conviction = "elevated" if (a_fired and b_fired) or near_52wk else "standard"
+        conviction = "elevated" if (a_fired and b_fired) else "standard"
 
         # --- Liquidity classification ---
         liquidity_class = self._classify_liquidity(df)
@@ -667,7 +651,6 @@ class SignalEngine:
             "strategy_d": d_fired,
             "near_52wk_high": near_52wk,
             "rs_value": rs_val,
-            "ema21": round(e21, 4),
             "macd_hist": round(float(macd_hist_series.iloc[-1]), 6) if macd_hist_series is not None else None,
             "atr": round(atr_val, 4),
             "vcp_structure_compression": sc_ratio,

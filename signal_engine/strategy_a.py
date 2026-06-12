@@ -68,11 +68,14 @@ class StrategyA:
         """
         e21   = float(indicators["ema_21"].iloc[-1])
         e50   = float(indicators["ema_50"].iloc[-1])
+        e100  = float(indicators["ema_100"].iloc[-1])
+        e200  = float(indicators["ema_200"].iloc[-1])
         close = float(df["close"].iloc[-1])
 
-        # Price must still be above EMA50 — the engine's Guard A confirms the full
-        # EMA chain is aligned, but we also require close > EMA50 to ensure price
-        # has not already broken down through its medium-term trend line.
+        # EMA chain: full bullish order required.
+        if not (e21 > e50 > e100 > e200):
+            return False, "strategy_a:ema_chain_not_aligned"
+
         if close <= e50:
             return False, "strategy_a:close_below_ema50"
 
