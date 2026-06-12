@@ -45,7 +45,7 @@ costs:
 # -----------------------------------------------------------------------------
 data_fetcher:
   provider: 'yfinance'          # OHLCV data provider — 'yfinance' (default) or 'eodhd'
-  history_days: 2000             # Calendar days of OHLCV history to fetch per ticker
+  history_days: 800             # Calendar days of OHLCV history to fetch per ticker
                                  # 700 days ≈ 490 trading bars — extended for walk-forward simulation
                                  # (EMA200 warmup ~200 bars + meaningful simulation runway)
   workers: 8                    # Parallel threads per batch for fetching tickers
@@ -215,6 +215,7 @@ orders:
 watchlist:
   nasdaq100_file: './data_fetcher/tickers/nasdaq100.txt'        # Nasdaq-100 constituents (~99 tickers)
   sp500_file: './data_fetcher/tickers/sp500.txt'                # S&P 500 constituents (~499 tickers)
+  russell2000_file: './data_fetcher/tickers/russell2000.txt'    # Russell 2000 constituents (~2000 tickers)
   custom_file: './data_fetcher/tickers/custom.txt'              # Manually curated supplemental list
   custom: []                    # Inline list — add tickers here for quick one-off additions
                                  # e.g. custom: ['TSLA', 'SMCI']
