@@ -1578,7 +1578,7 @@ Priority: **Must** (non-negotiable) · **Should** (strongly recommended for v1) 
 | ID | Component | Requirement | Priority |
 |---|---|---|---|
 | RG-01 | Report Generator | Generate per-trade HTML report including annotated price chart, signal metadata, trade timeline, financial summary, and R multiple achieved | Must |
-| RG-02 | Report Generator | Annotate chart with: entry, initial stop, cost-floor level, target, trail stop progression, exit point, peak price | Must |
+| RG-02 | Report Generator | Annotate chart with: entry, initial stop, cost-floor level, target, trail stop progression, exit point, peak price and market regime over time | Must |
 | RG-03 | Report Generator | Include exit narrative in report: exit_reason, bot_initiated flag, run_type, optional exit_note | Must |
 | RG-04 | Report Generator | Generate portfolio summary report: open positions, running risk, YTD closed trade stats | Should |
 | RG-05 | Report Generator | Generate annual tax export as CSV: all closed positions with ISIN, dates, prices, quantities, gross P&L, actual costs, net P&L | Must |

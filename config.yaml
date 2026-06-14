@@ -250,6 +250,22 @@ walk_forward:
 
 
 # -----------------------------------------------------------------------------
+# Report Generator (on-demand diaries, portfolio summary, tax export)
+# -----------------------------------------------------------------------------
+reporting:
+  report_dir: './reports'         # Output directory for generated HTML/CSV reports
+                                   # Per-trade diaries: <report_dir>/trade_<TICKER>_<ENTRY>.html
+                                   # Portfolio summary: <report_dir>/portfolio_summary.html
+                                   # Tax export:        <report_dir>/tax_<YEAR>.csv
+  chart_context_bars: 20          # Trading bars of OHLCV to show before entry and after exit
+                                   # on the per-trade chart, for visual context around the trade
+                                   #
+                                   # Data sources are NOT configured here — they are derived:
+                                   #   --source live → risk.db_path        (risk_positions)
+                                   #   --source sim  → walk_forward.wf_db_path (wf_positions)
+
+
+# -----------------------------------------------------------------------------
 # Logging
 # -----------------------------------------------------------------------------
 logging:

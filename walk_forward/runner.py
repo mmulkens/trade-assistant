@@ -44,10 +44,10 @@ from risk_layer.layer import RiskLayer
 from risk_layer import state as rl_state
 from position_manager import state as pm_state
 from signal_engine.engine import SignalEngine
-from signal_engine import indicators as ind
 from utils import pm_math as pm
 
 from . import storage
+from . import driver
 from .walker import DataFrameWalker
 from .sim_pm import SimPositionManager
 
@@ -335,26 +335,27 @@ class WalkForwardRunner:
 
                 today_bar     = df.iloc[-1]
                 current_price = float(today_bar["close"])
+                trading_days  = self._count_trading_days(pos, date, sim_dates)
 
-                # Update peak_price in DB if today set a new high
-                current_peak = float(pos.get("peak_price") or pos.get("fill_price") or pos["entry_price"])
-                if current_price > current_peak:
-                    pm_state.update_peak_price(ticker, current_price, self._wf_db_path)
-                    pos["peak_price"] = current_price
-
-                atr_series   = ind.atr(df, self._atr_period)
-                atr_value    = float(atr_series.iloc[-1])
-                trading_days = self._count_trading_days(pos, date, sim_dates)
-
-                result = sim_pm.evaluate(
+                # Shared per-bar driver: updates pos['peak_price'] in-memory,
+                # computes ATR14, and runs the SimPositionManager evaluation.
+                # The Report Generator drives this same function to replay the
+                # trail line for its charts, so the two paths cannot diverge.
+                advance = driver.advance_one_bar(
+                    sim=sim_pm,
                     position=pos,
-                    bar=today_bar,
+                    df=df,
+                    config=wf_config,
+                    atr_period=self._atr_period,
                     signal_queue=ranked,
                     all_open_positions=open_positions,
-                    config=wf_config,
-                    atr_value=atr_value,
                     trading_days=trading_days,
                 )
+                result = advance.result
+
+                # Persist a new peak high to the DB (driver advanced it in-memory)
+                if advance.peak_updated:
+                    pm_state.update_peak_price(ticker, current_price, self._wf_db_path)
 
                 if result.closed:
                     sim_closed_at = date_str + "T00:00:00+00:00"

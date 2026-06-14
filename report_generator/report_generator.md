@@ -1,0 +1,159 @@
+# Report Generator
+
+The Report Generator is a separate, on-demand module that reads from SQLite (and the Parquet OHLCV cache) and produces human-readable outputs. It never connects to IBKR or the live bot. It serves three purposes: a per-trade **trading diary** for performance review, a **portfolio summary** snapshot, and an annual **tax export** for compliance.
+
+```
+                 ┌──────────────────────────────────────────────┐
+   --source live │ risk.db   → risk_positions  (the live bot)    │
+   --source sim  │ wf_sim.db → wf_positions    (walk-forward)    │
+                 └──────────────────────┬───────────────────────┘
+                                        ▼
+                                   loader.py            ← normalizes BOTH schemas
+                                        │                 into one Trade dataclass
+                       ┌────────────────┼────────────────┐
+                       ▼                ▼                ▼
+                   diary.py        portfolio.py        tax.py
+                       │                │                │
+                  replay.py  ◄──────────┘                │   (replay = current stop
+                       │     (trail line, peak, window)  │    + current risk per pos)
+                       ▼                                 ▼
+                  charts.py                          tax_<year>.csv
+            (Plotly annotated HTML)          portfolio_summary.html
+              trade_<TICKER>_<date>.html
+```
+
+The whole module reads only — no writes to any trade database, no IBKR, no live connection (RG-08, RG-09). Output goes to `reporting.report_dir` (RG-10).
+
+---
+
+## The two-schema problem (and how it's hidden)
+
+The design doc claimed `wf_positions` was "compatible with the Report Generator without modification." In practice the two position schemas **diverge**, and `wf_positions` is **missing** several fields the diary wants:
+
+| Need | `risk_positions` (live) | `wf_positions` (sim) |
+|---|---|---|
+| column naming | `opened_at` / `closed_at` / `close_price` / `close_reason` | `entry_date` / `exit_date` / `exit_price` / `exit_reason` |
+| peak_price | stored | **missing** → replayed |
+| trail progression | only final stop | only final stop → replayed |
+| target_price | stored | **missing** → recomputed |
+| isin | stored (IBKR) | **missing** → pseudo-ISIN |
+
+Rather than scatter `if source == 'live'` through the chart/diary/tax code, **`loader.py` normalizes every row into a single `Trade` dataclass.** Downstream modules only ever see a `Trade`; they neither know nor care which database it came from.
+
+### Reconstructed fields
+
+- **`target_price` (sim):** recomputed with the Signal Engine's geometry — `entry + min_rr_ratio × initial_risk_per_share`.
+- **`isin` (sim):** a deterministic pseudo-ISIN `WF-ISIN-<ticker zero-padded to 6>` (e.g. `AAPL → WF-ISIN-00AAPL`). The `WF-` prefix makes it obvious in any export that the row is simulated, never a real taxable event.
+- **`peak_price` / trail progression:** not in the loader at all — reconstructed by `replay.py` (below).
+
+### The initial-stop subtlety
+
+The chart annotates the **initial** stop, but the trail mutates the stop over the trade's life. The stored `stop_price` is therefore the *final* trailed stop, not the entry stop. The loader recovers the initial stop from immutable fields:
+
+- **sim:** `wf_positions.risk_amount` is written once at open and never updated (the runner only advances `stop_price`), so `initial_stop = entry − risk_amount / shares`.
+- **live:** `risk_positions.stop_price / risk_per_share / risk_amount` are all trailed, but `position_risk_pct` and `portfolio_value_at_open` are not, so `initial_risk = position_risk_pct/100 × portfolio_value_at_open` and `initial_stop = entry − initial_risk/shares`.
+
+---
+
+## Trail replay — one code path, zero drift
+
+RG-02 requires the chart to show "trail stop progression," but no schema stores the day-by-day trail path. `replay.py` reconstructs it by **replaying the trade over its cached OHLCV bars** — and it drives the *exact same* code the simulator uses, so the chart can never disagree with what actually happened.
+
+That shared code is `walk_forward/driver.advance_one_bar()`, extracted from the runner's inline per-bar loop specifically so both consumers call it:
+
+```
+walk_forward/driver.advance_one_bar()      ← the ONE per-bar orchestration
+   │   1. update running peak (highest CLOSE since entry)
+   │   2. compute ATR14 on truncated history (no lookahead)
+   │   3. call SimPositionManager.evaluate()  (which calls utils/pm_math)
+   ├──────────────► walk_forward/runner.py     (the simulation)
+   └──────────────► report_generator/replay.py (the chart)
+```
+
+There are two layers of trail logic and both are now shared:
+
+- **Layer 1 — primitives** (`utils/pm_math.py`): cost floor, volatility bucket, ATR multiplier, trail level, active stop, trigger test.
+- **Layer 2 — orchestration** (`walk_forward/driver.py`): how those primitives are fed (peak-from-close, ATR source, evaluate ordering).
+
+`replay.py` passes `signal_queue=[]` so the time-exit gate can never fire during a replay — it only ever advances the trail. The true exit comes from the database, not the replay. Everything is parameterized from `config.yaml`; changing a trail tunable moves the simulation and the diary chart together.
+
+---
+
+## What each report contains
+
+### Per-trade diary (`diary.py`, RG-01/02/03)
+A self-contained HTML page per trade:
+- **Annotated Plotly chart:** candlesticks, entry/exit markers, initial-stop / cost-floor / target levels, the reconstructed stepped trail line, the trail-trigger marker, the peak-high marker, and **market-regime background shading** (strong_bull / weak_bull / bear, classified from the benchmark exactly as `engine._market_regime` does).
+- **Signal metadata:** strategy, conviction, liquidity, run_type, ISIN.
+- **Timeline:** entry → trail trigger → exit, hold in trading days, peak high.
+- **Financials:** prices, shares, initial/final stop, gross P&L, costs, net P&L.
+- **R multiple:** planned (`min_rr_ratio`) vs achieved (net R = `net_pnl / risk_amount`, and gross price-R).
+- **Exit narrative:** reason, bot/manual, gap-filled flag, optional note.
+
+### Portfolio summary (`portfolio.py`, RG-04)
+A snapshot of current state:
+- Open positions with current price (latest cached close), unrealised P&L, **current trailed stop** and trail status (recovered via `replay.py`).
+- Running open-risk % vs the `max_open_risk_pct` ceiling, with headroom.
+- Closed-trade stats: count, win rate, average net R, gross & net P&L (current calendar year for live; whole run for sim).
+- Daily loss-limit status (live only — read from the Risk Layer state).
+
+### Annual tax export (`tax.py`, RG-05/06/07)
+One CSV per calendar year, filtered on the **exit** year (the taxable event):
+- Per position: ISIN, instrument, open/close date, quantity, entry/exit price, gross P&L, actual costs (entry+exit commissions), net P&L.
+- A final **aggregate row**: total gross, total costs, total net.
+
+---
+
+## CLI
+
+```bash
+python -m report_generator trade <TICKER> <ENTRY_DATE> [--source sim|live] [--run-id ID]
+python -m report_generator summary                      [--source sim|live] [--run-id ID]
+python -m report_generator tax <YEAR>                   [--source sim|live] [--run-id ID]
+```
+
+- `--source` defaults to `live` (the live bot's `risk.db`); `sim` reads `wf_sim.db`.
+- `--run-id` applies to `sim` only; omit it to use the **latest** run.
+
+Examples:
+```bash
+python -m report_generator trade AEVA 2025-06-02 --source sim
+python -m report_generator summary --source sim
+python -m report_generator tax 2025 --source sim
+```
+
+---
+
+## What it does NOT do
+
+- **No live connection** — reads SQLite + Parquet only; never touches IBKR or the running bot (RG-09).
+- **No real-time generation** — all reports are on demand (RG-08).
+- **No writes to trade databases** — output is HTML/CSV files in `reporting.report_dir` only.
+- **No independent trail math** — the trail line is always the shared `walk_forward.driver` path, never a reimplementation.
+- **Tax export for sim is not compliant** — pseudo-ISINs make it a format preview, not a real return.
+
+---
+
+## Files
+
+- `loader.py` — `Trade` dataclass; normalized live/sim access; pseudo-ISIN; initial-stop recovery; run selection.
+- `replay.py` — trail/peak/window reconstruction via the shared `walk_forward.driver`.
+- `charts.py` — Plotly annotated figure, including regime shading.
+- `diary.py` — per-trade HTML assembly + derived metrics.
+- `portfolio.py` — portfolio summary HTML.
+- `tax.py` — annual CSV export.
+- `__main__.py` — CLI (argparse).
+
+## Config (`config.yaml` → `reporting`)
+
+```yaml
+reporting:
+  report_dir: './reports'        # output directory for HTML/CSV
+  chart_context_bars: 20         # OHLCV bars shown before entry / after exit
+```
+Data sources are derived, not configured: `--source live` → `risk.db_path`; `--source sim` → `walk_forward.wf_db_path`.
+
+## Dependencies
+
+Adds **Plotly** (`pip install plotly`) for interactive HTML charts. pandas is already a project dependency (used here for the tax CSV and OHLCV handling).
+```
