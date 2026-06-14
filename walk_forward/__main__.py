@@ -165,6 +165,16 @@ def _cmd_summary(config: dict, args: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    # The summary uses Unicode box characters (─ →) that the default Windows
+    # console code page (cp1252) cannot encode, which crashes print_summary with
+    # a 'charmap' codec error.  Force stdout to UTF-8 so the formatted output
+    # prints on any platform.  Guarded: a redirected/older stream may lack
+    # reconfigure().
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
     config = _load_config()
 
     # Strip --strategies <list> from argv before dispatching to subcommands.
