@@ -12,7 +12,7 @@
 risk:
   max_position_risk_pct: 1.5    # Maximum % of total portfolio value risked on a single trade
                                  # (entry price − stop price) × shares / portfolio value
-  max_open_risk_pct: 9.0        # Maximum total open risk across all positions combined
+  max_open_risk_pct: 12.0       # Maximum total open risk across all positions combined
                                  # Prevents over-exposure when multiple trades are open
   daily_loss_limit_pct: 3.0     # If the portfolio loses this % in a single day, halt all
                                  # new orders for the remainder of the session
@@ -159,7 +159,7 @@ signal_engine:
   # Gate 1 — Structure compression: short-window range / long-window range
   structure_short_bars: 5          # Terminal squeeze window (bars)
   structure_long_bars: 20         # Full consolidation baseline window (bars)
-  structure_compression_max: 0.33  # Terminal window must be within 40% of full base range
+  structure_compression_max: 0.35  # Terminal window must be within 40% of full base range
 
   # Gate 2 — Accumulation character: down-close volume / total volume
   down_vol_bars: 20               # Rolling window (bars) for accumulation character check
@@ -245,6 +245,8 @@ walk_forward:
   min_warmup_bars: 200              # Simulation skips days until benchmark has this many bars
                                     # (EMA200 requires ~200 bars to be meaningful)
   min_ticker_days: 700              # Tickers with fewer calendar days of cache are skipped
+  sim_start: '2024-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
+                                    # Leave blank or remove to derive from warmup bars.
 
 
 # -----------------------------------------------------------------------------

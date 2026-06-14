@@ -131,8 +131,27 @@ class WalkForwardRunner:
                 f"Benchmark has {len(bench_idx)} bars; need {self._min_warmup_bars} for warmup"
             )
 
-        # Simulation starts after the warmup window
-        sim_dates: list[pd.Timestamp] = list(bench_idx[self._min_warmup_bars:])
+        # Simulation starts after the warmup window, or at a manually configured date.
+        # sim_start from config clips the benchmark index so warmup still uses all
+        # bars before that date — indicator state is fully primed on day one.
+        cfg_sim_start: str = self._config["walk_forward"].get("sim_start", "") or ""
+        if cfg_sim_start:
+            cutoff = pd.Timestamp(cfg_sim_start)
+            sim_dates = [d for d in bench_idx if d >= cutoff]
+            if not sim_dates:
+                raise RuntimeError(
+                    f"sim_start '{cfg_sim_start}' is after the last benchmark date"
+                )
+            # Ensure enough warmup bars exist before the cutoff
+            bars_before = sum(1 for d in bench_idx if d < cutoff)
+            if bars_before < self._min_warmup_bars:
+                raise RuntimeError(
+                    f"sim_start '{cfg_sim_start}' leaves only {bars_before} warmup bars "
+                    f"(need {self._min_warmup_bars})"
+                )
+        else:
+            sim_dates = list(bench_idx[self._min_warmup_bars:])
+
         if not sim_dates:
             raise RuntimeError("No simulation dates remain after the warmup period")
 
