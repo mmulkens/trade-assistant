@@ -84,7 +84,7 @@ There are two layers of trail logic and both are now shared:
 ### Per-trade diary (`diary.py`, RG-01/02/03)
 A self-contained HTML page per trade. The chart is a **2-panel** Plotly figure:
 - **Price panel:** candlesticks, entry/exit markers, initial-stop / cost-floor / target levels, the reconstructed stepped trail line, an **ATR trail band** (the envelope between the running peak and `peak − multiplier×ATR` the trail rides), the trail-trigger marker, the peak-high marker, and **market-regime background shading** (strong_bull / weak_bull / bear, classified from the benchmark exactly as `engine._market_regime` does).
-- **MACD panel:** the fast MACD on the stock's daily **low** (`macd_exit_fast`/`slow`/`signal`, default 3/21/3) — thin MACD line + thicker signal line + zero line. Same indicator the benchmark exit signal uses (see `walk_forward/sim_results/benchmark_exit_signal.md`).
+- **MACD panel:** the fast MACD on the stock's daily **low** (`macd_regime_fast`/`slow`/`signal`, default 3/21/3) — thin MACD line + thicker signal line + zero line. Same indicator the benchmark exit signal uses (see `walk_forward/sim_results/benchmark_exit_signal.md`).
 - **Signal metadata:** strategy, conviction, liquidity, run_type, ISIN.
 - **Timeline:** entry → trail trigger → exit, hold in trading days, peak high.
 - **Financials:** prices, shares, initial/final stop, gross P&L, costs, net P&L.

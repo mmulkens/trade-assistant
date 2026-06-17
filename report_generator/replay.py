@@ -176,9 +176,9 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
     se = config["signal_engine"]
     macd_line, macd_signal, _ = ind.macd(
         df["low"],
-        fast=int(se["macd_exit_fast"]),
-        slow=int(se["macd_exit_slow"]),
-        signal_period=int(se["macd_exit_signal"]),
+        fast=int(se["macd_regime_fast"]),
+        slow=int(se["macd_regime_slow"]),
+        signal_period=int(se["macd_regime_signal"]),
     )
     macd_line = macd_line.reindex(window_df.index)
     macd_signal = macd_signal.reindex(window_df.index)

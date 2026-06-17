@@ -304,8 +304,8 @@ separately via tightened trail-stop logic.
 
 **Signal Engine / Regime module** (unchanged from Ch. 1):
 - Compute `MACD_low` and `signal_low` on benchmark daily lows
-- Track consecutive negative signal days: `macd_exit_days: int`
-- Emit `benchmark_macd_confirmed: bool` = True when `macd_exit_days >= N` (N = 5 recommended)
+- Track consecutive negative signal days: `macd_regime_days: int`
+- Emit `benchmark_macd_confirmed: bool` = True when `macd_regime_days >= N` (N = 5 recommended)
 - Emit `benchmark_macd_active: bool` = True for the full duration of any triggered episode
 
 **Position Manager / Sim Executor:**
@@ -319,10 +319,10 @@ separately via tightened trail-stop logic.
 
 ```yaml
 signal_engine:
-  macd_exit_fast: 3          # Fast EMA period on benchmark lows
-  macd_exit_slow: 21         # Slow EMA period on benchmark lows
-  macd_exit_signal: 3        # Signal line EMA period
-  macd_exit_confirm_days: 5  # Consecutive trigger days before acting
+  macd_regime_fast: 3          # Fast EMA period on benchmark lows
+  macd_regime_slow: 21         # Slow EMA period on benchmark lows
+  macd_regime_signal: 3        # Signal line EMA period
+  macd_regime_confirm_days: 5  # Consecutive trigger days before acting
 ```
 
 ---
@@ -360,17 +360,17 @@ Mechanism 2's job.
   called from both `scan()` paths. On a red day `scan()` returns an empty signal
   list (same code path as "no strategy accepts the regime"), so the runner enters
   nothing.
-- **Config:** `signal_engine.macd_exit_*` — these are the shared "general"
+- **Config:** `signal_engine.macd_regime_*` — these are the shared "general"
   benchmark-MACD params (the Report Generator's MACD panels read the same
-  `macd_exit_fast/slow/signal`).
+  `macd_regime_fast/slow/signal`).
 
 ```yaml
 signal_engine:
-  macd_exit_filter: true        # enable/disable the regime gate
-  macd_exit_fast: 3
-  macd_exit_slow: 21
-  macd_exit_signal: 3
-  macd_exit_confirm_days: 1     # N — red after this many consecutive negative days
+  macd_regime_filter: true        # enable/disable the regime gate
+  macd_regime_fast: 3
+  macd_regime_slow: 21
+  macd_regime_signal: 3
+  macd_regime_confirm_days: 1     # N — red after this many consecutive negative days
 ```
 
 Side effect to be aware of: on a red day the signal queue is empty, so the

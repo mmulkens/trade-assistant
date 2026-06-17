@@ -76,7 +76,7 @@ class WalkForwardRunner:
         # Benchmark-MACD per-position drawdown protection.  Its "red" state is
         # computed here in the runner (the runner owns the benchmark series) and
         # passed into the per-bar driver.  Independent of the entry-side regime
-        # gate, which lives in the SignalEngine (signal_engine.macd_exit_*).
+        # gate, which lives in the SignalEngine (signal_engine.macd_regime_*).
         pm_cfg = config["position_manager"]
         self._macd_protect_enabled: bool = bool(pm_cfg.get("macd_protect_enabled", False))
         self._macd_protect_fast: int = int(pm_cfg.get("macd_protect_fast", 3))

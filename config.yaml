@@ -10,7 +10,7 @@
 # Risk management (enforced by the Risk Layer)
 # -----------------------------------------------------------------------------
 risk:
-  max_position_risk_pct: 1.2    # Maximum % of total portfolio value risked on a single trade
+  max_position_risk_pct: 1.5    # Maximum % of total portfolio value risked on a single trade
                                  # (entry price − stop price) × shares / portfolio value
   max_open_risk_pct: 12.0       # Maximum total open risk across all positions combined
                                  # Prevents over-exposure when multiple trades are open
@@ -89,7 +89,7 @@ signal_engine:
 
   # --- Benchmark MACD market-regime gate (green/red light for new entries) ---
   # A fast MACD computed on the benchmark's daily LOW.  When the signal line has
-  # been < 0 for macd_exit_confirm_days consecutive sessions the light is RED and
+  # been < 0 for macd_regime_confirm_days consecutive sessions the light is RED and
   # new entries are halted — in addition to the EMA regime filter above (both must
   # be bullish to enter).  The LOW is used because lows lead closes in downside
   # momentum, giving an earlier warning.  These three fast/slow/signal params are
@@ -97,11 +97,11 @@ signal_engine:
   # panels read them too.  Per-position protection has its own independent set
   # (position_manager.macd_protect_*).  Empirical basis + design:
   # walk_forward/sim_results/benchmark_exit_signal.md
-  macd_exit_filter: true          # false = ignore the MACD regime gate entirely
-  macd_exit_fast: 3               # Fast EMA period (applied to daily low)
-  macd_exit_slow: 21              # Slow EMA period (applied to daily low)
-  macd_exit_signal: 3             # Signal-line EMA period (EMA of the MACD line)
-  macd_exit_confirm_days: 1       # Signal must be < 0 for this many consecutive
+  macd_regime_filter: true          # false = ignore the MACD regime gate entirely
+  macd_regime_fast: 3               # Fast EMA period (applied to daily low)
+  macd_regime_slow: 21              # Slow EMA period (applied to daily low)
+  macd_regime_signal: 3             # Signal-line EMA period (EMA of the MACD line)
+  macd_regime_confirm_days: 1       # Signal must be < 0 for this many consecutive
                                    # days before the light turns red (1 = act immediately)
 
 
@@ -114,12 +114,12 @@ signal_engine:
   ema_period: 21                  # Pullback anchor for Strategy A; part of chain for all
 
   # ATR — Wilder's smoothing; used for stop-floor and position manager trail
-  atr_period: 20
+  atr_period: 14
 
   # Stop price — applied after any strategy fires, shared geometry
   swing_low_period: 10            # Lookback bars for structural stop (lowest low)
-  stop_atr_multiplier: 2.5        # ATR floor: stop must be at least this many ATRs below entry
-  stop_hard_cap_pct: 10.0         # Maximum stop distance as % of entry price
+  stop_atr_multiplier: 2        # ATR floor: stop must be at least this many ATRs below entry
+  stop_hard_cap_pct: 12.0         # Maximum stop distance as % of entry price
 
   # Target price
   min_rr_ratio: 2.0               # Minimum R:R for the technical target (entry + ratio × risk)
@@ -176,19 +176,19 @@ signal_engine:
   # Gate 1 — Structure compression: short-window range / long-window range
   structure_short_bars: 5          # Terminal squeeze window (bars)
   structure_long_bars: 20         # Full consolidation baseline window (bars)
-  structure_compression_max: 0.3  # Terminal window must be within 40% of full base range
+  structure_compression_max: 0.35  # Terminal window must be within 40% of full base range
 
   # Gate 2 — Accumulation character: down-close volume / total volume
   down_vol_bars: 20               # Rolling window (bars) for accumulation character check
   down_vol_share_max: 0.4        # <= 45% of volume on down-close days
 
   # Gate 3 — Volume dry-up: recent avg volume / long-term avg volume
-  pivot_dryup_bars: 3             # Recent window (bars) for supply-exhaustion check
+  pivot_dryup_bars: 4             # Recent window (bars) for supply-exhaustion check
   pivot_dryup_baseline_bars: 20   # Long-term baseline window (bars)
-  pivot_dryup_max: 0.60           # Recent avg must be <= 85% of baseline
+  pivot_dryup_max: 0.70           # Recent avg must be <= 70% of baseline
 
   # Gate 4 — RS line leadership slope (proximity uses rs_52wk_high_pct above)
-  rs_slope_bars: 15               # RS slope must be >= 0 over this many bars
+  rs_slope_bars: 10               # RS slope must be >= 0 over this many bars
 
   # Strategy C only: proximity to pivot
   vcp_proximity_pct: 5            # Price must be within 5% below the 50-day pivot
@@ -198,7 +198,7 @@ signal_engine:
 # Position Manager
 # -----------------------------------------------------------------------------
 position_manager:
-  trail_trigger_r: 2.0          # Move stop to breakeven once profit reaches this multiple of
+  trail_trigger_r: 1.5          # Move stop to breakeven once profit reaches this multiple of
                                  # initial risk (e.g. 1.5R profit → stop moves to entry)
   time_limit_days: 28            # Exit any position that has not hit its target within this
                                  # many trading days — prevents capital being tied up in stalled trades
@@ -217,7 +217,7 @@ position_manager:
   # --- Benchmark MACD per-position drawdown protection ---
   # Independent benchmark-MACD set (own fast/slow/signal + confirm days) so the
   # per-position exit can be tuned separately from the market-regime gate
-  # (signal_engine.macd_exit_*).  Computed on the benchmark's daily LOW.
+  # (signal_engine.macd_regime_*).  Computed on the benchmark's daily LOW.
   # When the signal line has been < 0 for macd_protect_confirm_days consecutive
   # sessions, each open position is evaluated:
   #   - underwater (close <= entry)  → closed at the bar close (exit_reason 'macd_exit')
@@ -240,7 +240,7 @@ position_manager:
 # Order parameters
 # -----------------------------------------------------------------------------
 orders:
-  entry_buffer_pct: 0.1         # Buy limit price is set this % above the signal's entry_price
+  entry_buffer_pct: 0.5         # Buy limit price is set this % above the signal's entry_price
                                  # Ensures the order fills on momentum without missing the move
   stop_limit_band_pct: 0.4      # Stop-limit orders: limit price is set this % below the stop
                                  # Provides a band so the limit doesn't prevent execution in
@@ -283,7 +283,7 @@ walk_forward:
   min_warmup_bars: 200              # Simulation skips days until benchmark has this many bars
                                     # (EMA200 requires ~200 bars to be meaningful)
   min_ticker_days: 700              # Tickers with fewer calendar days of cache are skipped
-  sim_start: '2022-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
+  sim_start: '2025-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
                                     # Leave blank or remove to derive from warmup bars.
 
 

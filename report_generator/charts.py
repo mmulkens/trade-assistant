@@ -108,8 +108,8 @@ def build_figure(trade: Trade, rep: ReplayResult, config: dict) -> go.Figure:
     """Build the annotated per-trade figure: price panel + ATR panel."""
     df = rep.window_df
     se = config["signal_engine"]
-    macd_title = (f"MACD ({se['macd_exit_fast']}/{se['macd_exit_slow']}/"
-                  f"{se['macd_exit_signal']} on low)")
+    macd_title = (f"MACD ({se['macd_regime_fast']}/{se['macd_regime_slow']}/"
+                  f"{se['macd_regime_signal']} on low)")
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04,
         row_heights=[0.78, 0.22],

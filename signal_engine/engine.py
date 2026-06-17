@@ -168,15 +168,15 @@ class SignalEngine:
         self._regime_ema_secondary: int = se.get("regime_ema_secondary", 50)
 
         # Benchmark MACD market-regime gate (computed on the benchmark's daily
-        # LOW).  When the signal line has been < 0 for macd_exit_confirm_days
+        # LOW).  When the signal line has been < 0 for macd_regime_confirm_days
         # consecutive sessions the light is red and new entries are halted, in
         # addition to the EMA regime classification above.  These are the same
         # fast/slow/signal params the Report Generator's MACD panels read.
-        self._macd_exit_filter: bool = bool(se.get("macd_exit_filter", False))
-        self._macd_exit_fast: int = int(se.get("macd_exit_fast", 3))
-        self._macd_exit_slow: int = int(se.get("macd_exit_slow", 21))
-        self._macd_exit_signal: int = int(se.get("macd_exit_signal", 3))
-        self._macd_exit_confirm_days: int = int(se.get("macd_exit_confirm_days", 1))
+        self._macd_regime_filter: bool = bool(se.get("macd_regime_filter", False))
+        self._macd_regime_fast: int = int(se.get("macd_regime_fast", 3))
+        self._macd_regime_slow: int = int(se.get("macd_regime_slow", 21))
+        self._macd_regime_signal: int = int(se.get("macd_regime_signal", 3))
+        self._macd_regime_confirm_days: int = int(se.get("macd_regime_confirm_days", 1))
         # RS slope lookback — used for VCP diagnostic computation (SE-38/SE-39)
         self._rs_slope_bars: int = se.get("rs_slope_bars", 10)
 
@@ -422,21 +422,21 @@ class SignalEngine:
         """Return True when the benchmark MACD regime gate is RED (halt entries).
 
         Computes the fast MACD signal line on the benchmark's daily LOW and
-        returns True when it has been below zero for macd_exit_confirm_days
+        returns True when it has been below zero for macd_regime_confirm_days
         consecutive sessions.  This gate is independent of the EMA regime
         classification and is ANDed with it: both must be bullish for entries
         to proceed.  Returns False when the filter is disabled or there is not
         enough benchmark history to compute the signal — i.e. it never blocks
         on missing data, it only blocks on a confirmed red reading.
         """
-        if not self._macd_exit_filter:
+        if not self._macd_regime_filter:
             return False
-        if df is None or len(df) < self._macd_exit_slow + self._macd_exit_signal:
+        if df is None or len(df) < self._macd_regime_slow + self._macd_regime_signal:
             return False
         signal_line = ind.macd_low_signal(
-            df, self._macd_exit_fast, self._macd_exit_slow, self._macd_exit_signal
+            df, self._macd_regime_fast, self._macd_regime_slow, self._macd_regime_signal
         )
-        return ind.sustained_negative(signal_line, self._macd_exit_confirm_days)
+        return ind.sustained_negative(signal_line, self._macd_regime_confirm_days)
 
     def _scan_prepared(
         self,
