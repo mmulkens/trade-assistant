@@ -28,6 +28,7 @@ from risk_layer import state as rl_state
 
 from . import loader
 from . import replay
+from .stats import closed_stats as _closed_stats
 from .diary import _CSS, _money, _num, _esc, _row, _pnl_class
 from .loader import Trade
 
@@ -71,28 +72,6 @@ def _open_view(trade: Trade, config: dict) -> dict:
         "current_stop": current_stop,
         "trailing": trailing,
         "current_risk": current_risk,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Closed-trade statistics
-# ---------------------------------------------------------------------------
-
-def _closed_stats(trades: list[Trade]) -> dict:
-    """Aggregate win rate / average R / P&L over a list of closed trades."""
-    n = len(trades)
-    wins = sum(1 for t in trades if (t.net_pnl or 0) >= 0)
-    gross = sum((t.gross_pnl or 0.0) for t in trades)
-    net = sum((t.net_pnl or 0.0) for t in trades)
-    rs = [(t.net_pnl / t.risk_amount) for t in trades if t.net_pnl is not None and t.risk_amount]
-    avg_r = (sum(rs) / len(rs)) if rs else None
-    return {
-        "count": n,
-        "wins": wins,
-        "win_rate": (wins / n * 100.0) if n else None,
-        "gross": gross,
-        "net": net,
-        "avg_r": avg_r,
     }
 
 

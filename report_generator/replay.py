@@ -29,6 +29,7 @@ from typing import Optional
 import pandas as pd
 
 from data_fetcher import cache as real_cache
+from signal_engine import indicators as ind
 from utils import pm_math as pm
 from walk_forward import driver
 from walk_forward.sim_pm import SimPositionManager
@@ -43,6 +44,8 @@ class ReplayResult:
     window_df: pd.DataFrame                 # OHLCV slice to plot (with context bars)
     trail_dates: list = field(default_factory=list)   # trading days entry→exit
     trail_stops: list = field(default_factory=list)   # active stop on each of those days
+    peak_series: list = field(default_factory=list)   # running peak close per day (band top)
+    atr_trail_series: list = field(default_factory=list)  # peak − mult×ATR per day (band bottom)
     initial_stop: float = 0.0
     final_stop: float = 0.0
     cost_floor: float = 0.0
@@ -53,6 +56,9 @@ class ReplayResult:
     trail_trigger_date: Optional[pd.Timestamp] = None
     trail_trigger_price: Optional[float] = None
     hold_trading_days: int = 0              # bars held, entry→exit inclusive
+    # MACD (fast/slow/signal on daily LOW) over the chart window — bottom panel
+    macd_line: Optional[pd.Series] = None
+    macd_signal: Optional[pd.Series] = None
 
 
 def replay_trade(trade: Trade, config: dict) -> ReplayResult:
@@ -61,6 +67,9 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
     atr_period = int(config["position_manager"]["atr_period"])
     tob_pct = float(config["costs"]["tob_pct"])
     context_bars = int(config["reporting"]["chart_context_bars"])
+    atr_buckets = config["position_manager"]["atr_buckets"]
+    low_th = float(atr_buckets["low_threshold_pct"])
+    high_th = float(atr_buckets["high_threshold_pct"])
 
     df = real_cache.load(trade.ticker, cache_dir)
     if df is None or df.empty:
@@ -97,6 +106,8 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
 
     trail_dates: list = []
     trail_stops: list = []
+    peak_series: list = []
+    atr_trail_series: list = []
     trigger_date: Optional[pd.Timestamp] = None
     trigger_price: Optional[float] = None
 
@@ -106,6 +117,8 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
             # Not enough history to compute ATR; hold the current stop.
             trail_dates.append(d)
             trail_stops.append(pos["stop_price"])
+            peak_series.append(pos["peak_price"])
+            atr_trail_series.append(pos["stop_price"])
             continue
 
         # signal_queue=[] → time-exit can never fire, so the replay only ever
@@ -129,8 +142,20 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
                 trigger_price = float(df.loc[d, "close"])
                 pos["trail_triggered"] = 1
 
+        # Raw ATR trail envelope for the band: peak − multiplier×ATR, using the
+        # same pm_math primitives the simulator uses (driver updated peak_price).
+        close_d = float(df.loc[d, "close"])
+        atr_d = advance.atr_value
+        peak_d = float(pos["peak_price"])
+        atr_pct = (atr_d / close_d * 100.0) if close_d else 0.0
+        bucket = pm.classify_volatility_bucket(atr_pct, low_th, high_th)
+        mult = pm.atr_multiplier(bucket, atr_buckets)
+        atr_trail = pm.atr_trail_level(peak_d, atr_d, mult)
+
         trail_dates.append(d)
         trail_stops.append(pos["stop_price"])
+        peak_series.append(peak_d)
+        atr_trail_series.append(atr_trail)
 
     # --- Peaks over the holding window ---
     if trade_dates:
@@ -146,10 +171,24 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
     end_i = min(len(df.index) - 1, df.index.searchsorted(exit_ts) + context_bars)
     window_df = df.iloc[start_i:end_i + 1]
 
+    # MACD on the stock's daily LOW for the bottom panel (config-driven periods;
+    # computed on full history so EMAs are warm, then sliced to the window).
+    se = config["signal_engine"]
+    macd_line, macd_signal, _ = ind.macd(
+        df["low"],
+        fast=int(se["macd_exit_fast"]),
+        slow=int(se["macd_exit_slow"]),
+        signal_period=int(se["macd_exit_signal"]),
+    )
+    macd_line = macd_line.reindex(window_df.index)
+    macd_signal = macd_signal.reindex(window_df.index)
+
     return ReplayResult(
         window_df=window_df,
         trail_dates=trail_dates,
         trail_stops=trail_stops,
+        peak_series=peak_series,
+        atr_trail_series=atr_trail_series,
         initial_stop=float(trade.stop_price),
         final_stop=(trail_stops[-1] if trail_stops else float(trade.stop_price)),
         cost_floor=pm.cost_floor(entry_price, shares, tob_pct),
@@ -160,4 +199,6 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
         trail_trigger_date=trigger_date,
         trail_trigger_price=trigger_price,
         hold_trading_days=len(trade_dates),
+        macd_line=macd_line,
+        macd_signal=macd_signal,
     )

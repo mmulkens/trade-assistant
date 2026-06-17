@@ -23,7 +23,7 @@
 import argparse
 import sys
 
-from . import diary, portfolio, tax
+from . import book, diary, portfolio, tax
 from .loader import SOURCES, load_config
 
 
@@ -50,6 +50,11 @@ def main() -> None:
     p_tax.add_argument("year", type=int)
     _add_source_args(p_tax)
 
+    p_book = sub.add_parser("book", help="full trade book: overview + every diary")
+    _add_source_args(p_book)
+    p_book.add_argument("--workers", type=int, default=None,
+                        help="parallel diary workers (default: min(8, cpu count))")
+
     args = parser.parse_args()
     config = load_config()
 
@@ -66,6 +71,10 @@ def main() -> None:
         elif args.command == "tax":
             path = tax.generate_tax_export(config, args.source, args.year, args.run_id)
             print(f"Tax export written: {path}")
+
+        elif args.command == "book":
+            path = book.generate_book(config, args.source, args.run_id, args.workers)
+            print(f"Trade book written: {path}")
 
     except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

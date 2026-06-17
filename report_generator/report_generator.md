@@ -82,8 +82,9 @@ There are two layers of trail logic and both are now shared:
 ## What each report contains
 
 ### Per-trade diary (`diary.py`, RG-01/02/03)
-A self-contained HTML page per trade:
-- **Annotated Plotly chart:** candlesticks, entry/exit markers, initial-stop / cost-floor / target levels, the reconstructed stepped trail line, the trail-trigger marker, the peak-high marker, and **market-regime background shading** (strong_bull / weak_bull / bear, classified from the benchmark exactly as `engine._market_regime` does).
+A self-contained HTML page per trade. The chart is a **2-panel** Plotly figure:
+- **Price panel:** candlesticks, entry/exit markers, initial-stop / cost-floor / target levels, the reconstructed stepped trail line, an **ATR trail band** (the envelope between the running peak and `peak − multiplier×ATR` the trail rides), the trail-trigger marker, the peak-high marker, and **market-regime background shading** (strong_bull / weak_bull / bear, classified from the benchmark exactly as `engine._market_regime` does).
+- **MACD panel:** the fast MACD on the stock's daily **low** (`macd_exit_fast`/`slow`/`signal`, default 3/21/3) — thin MACD line + thicker signal line + zero line. Same indicator the benchmark exit signal uses (see `walk_forward/sim_results/benchmark_exit_signal.md`).
 - **Signal metadata:** strategy, conviction, liquidity, run_type, ISIN.
 - **Timeline:** entry → trail trigger → exit, hold in trading days, peak high.
 - **Financials:** prices, shares, initial/final stop, gross P&L, costs, net P&L.
@@ -102,6 +103,17 @@ One CSV per calendar year, filtered on the **exit** year (the taxable event):
 - Per position: ISIN, instrument, open/close date, quantity, entry/exit price, gross P&L, actual costs (entry+exit commissions), net P&L.
 - A final **aggregate row**: total gross, total costs, total net.
 
+### Trade book (`book.py`)
+`book` renders an entire run into one self-contained folder `reports/<run>/`:
+- `index.html` — the **overview page**:
+  - A 3-panel figure: **equity curve** with entry ▲ / exit ▼ markers and a normalized **buy-&-hold benchmark** overlay; a muted **drawdown / underwater** panel; a **benchmark MACD exit-signal** panel (MACD on ^GSPC daily low + signal line + zero — signal < 0 is the sustained-downside flag) — all regime-shaded.
+  - **R-multiple distribution** histogram (0.2R bins) and **net P&L by month** bars.
+  - **Performance** and **Cost Analysis** cards (gross→net, total costs, turnover, cost % of turnover, costs as % of gross), plus open-at-end positions.
+  - A **trade-history table** with a chronological sequence id and alternating row shading, where every row links to that trade's diary.
+- `trade_<TICKER>_<entry>.html` — one diary per trade, generated **in parallel** with a process pool (`--workers`, default `min(8, cpu)`). ~90 diaries render in ~8s.
+
+Cost note: the sim models only Belgian TOB (`costs.tob_pct`, 0.35%/side → 0.70% round-trip on notional). IBKR commissions and slippage are not modelled, so live costs run higher. On a typical 80-trade run this TOB alone is ~21% of gross profit — surfaced in the Cost Analysis card.
+
 ---
 
 ## CLI
@@ -110,6 +122,7 @@ One CSV per calendar year, filtered on the **exit** year (the taxable event):
 python -m report_generator trade <TICKER> <ENTRY_DATE> [--source sim|live] [--run-id ID]
 python -m report_generator summary                      [--source sim|live] [--run-id ID]
 python -m report_generator tax <YEAR>                   [--source sim|live] [--run-id ID]
+python -m report_generator book                         [--source sim] [--run-id ID] [--workers N]
 ```
 
 - `--source` defaults to `live` (the live bot's `risk.db`); `sim` reads `wf_sim.db`.
@@ -136,11 +149,14 @@ python -m report_generator tax 2025 --source sim
 
 ## Files
 
-- `loader.py` — `Trade` dataclass; normalized live/sim access; pseudo-ISIN; initial-stop recovery; run selection.
-- `replay.py` — trail/peak/window reconstruction via the shared `walk_forward.driver`.
-- `charts.py` — Plotly annotated figure, including regime shading.
+- `loader.py` — `Trade` dataclass; normalized live/sim access; pseudo-ISIN; initial-stop recovery (from `wf_signals`); run selection.
+- `replay.py` — trail/peak/window reconstruction (incl. ATR band series) via the shared `walk_forward.driver`.
+- `charts.py` — per-trade 2-panel Plotly figure (price + ATR), regime shading.
+- `equity.py` — overview charts: equity/drawdown/benchmark figure, R-histogram, monthly P&L.
+- `stats.py` — shared aggregate stats: `closed_stats`, `cost_analysis`.
 - `diary.py` — per-trade HTML assembly + derived metrics.
 - `portfolio.py` — portfolio summary HTML.
+- `book.py` — full-run trade book: parallel diaries + overview index.
 - `tax.py` — annual CSV export.
 - `__main__.py` — CLI (argparse).
 
