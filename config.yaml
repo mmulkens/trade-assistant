@@ -87,14 +87,22 @@ signal_engine:
   regime_ema_secondary: 50        # weak_bull if above primary but below this EMA
                                    # Blocks entries during bear-market relief rallies (e.g. Dec 2022)
 
-  # --- Benchmark MACD exit signal (see walk_forward/sim_results/benchmark_exit_signal.md) ---
-  # Fast MACD on the benchmark's daily LOW; signal line < 0 flags sustained
-  # broad-market downside. Used by the Report Generator's MACD panels today;
-  # reserved for the portfolio-flush / conditional-exit mechanism when built.
+  # --- Benchmark MACD market-regime gate (green/red light for new entries) ---
+  # A fast MACD computed on the benchmark's daily LOW.  When the signal line has
+  # been < 0 for macd_exit_confirm_days consecutive sessions the light is RED and
+  # new entries are halted — in addition to the EMA regime filter above (both must
+  # be bullish to enter).  The LOW is used because lows lead closes in downside
+  # momentum, giving an earlier warning.  These three fast/slow/signal params are
+  # the single "general" benchmark-MACD definition: the Report Generator's MACD
+  # panels read them too.  Per-position protection has its own independent set
+  # (position_manager.macd_protect_*).  Empirical basis + design:
+  # walk_forward/sim_results/benchmark_exit_signal.md
+  macd_exit_filter: true          # false = ignore the MACD regime gate entirely
   macd_exit_fast: 3               # Fast EMA period (applied to daily low)
   macd_exit_slow: 21              # Slow EMA period (applied to daily low)
   macd_exit_signal: 3             # Signal-line EMA period (EMA of the MACD line)
-  macd_exit_confirm_days: 5       # Consecutive trigger days before acting (exit mechanism)
+  macd_exit_confirm_days: 1       # Signal must be < 0 for this many consecutive
+                                   # days before the light turns red (1 = act immediately)
 
 
   # ---------------------------------------------------------------------------
@@ -205,6 +213,27 @@ position_manager:
     low_multiplier: 1.5         # Trailing stop distance = low_multiplier × ATR  (tight trail)
     medium_multiplier: 2.0      # Trailing stop distance for medium-volatility instruments
     high_multiplier: 2.5        # Trailing stop distance = high_multiplier × ATR (loose trail)
+
+  # --- Benchmark MACD per-position drawdown protection ---
+  # Independent benchmark-MACD set (own fast/slow/signal + confirm days) so the
+  # per-position exit can be tuned separately from the market-regime gate
+  # (signal_engine.macd_exit_*).  Computed on the benchmark's daily LOW.
+  # When the signal line has been < 0 for macd_protect_confirm_days consecutive
+  # sessions, each open position is evaluated:
+  #   - underwater (close <= entry)  → closed at the bar close (exit_reason 'macd_exit')
+  #   - winning   (close >  entry)   → stop ratcheted up to (close − 1R), capped at
+  #                                     the cost floor, never lowered.  A position at
+  #                                     +0.4R moves its stop to −0.6R; at +1.3R the
+  #                                     cap pins it to break-even.  Positions already
+  #                                     trailing are unaffected (the cap sits below
+  #                                     the live trail).  See benchmark_exit_signal.md
+  #                                     (Chapter 2) for the empirical basis.
+  macd_protect_enabled: true      # false = no per-position MACD protection
+  macd_protect_fast: 3            # Fast EMA period (applied to daily low)
+  macd_protect_slow: 21           # Slow EMA period (applied to daily low)
+  macd_protect_signal: 3          # Signal-line EMA period (EMA of the MACD line)
+  macd_protect_confirm_days: 1    # Signal must be < 0 for this many consecutive
+                                   # days before protection acts (1 = act immediately)
 
 
 # -----------------------------------------------------------------------------

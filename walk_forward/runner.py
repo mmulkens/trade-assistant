@@ -44,6 +44,7 @@ from risk_layer.layer import RiskLayer
 from risk_layer import state as rl_state
 from position_manager import state as pm_state
 from signal_engine.engine import SignalEngine
+from signal_engine import indicators as ind
 from utils import pm_math as pm
 
 from . import storage
@@ -71,6 +72,17 @@ class WalkForwardRunner:
         self._benchmark: str = config["signal_engine"]["benchmark"]
         self._cache_dir: str = config["data_fetcher"]["cache_dir"]
         self._atr_period: int = int(config["position_manager"]["atr_period"])
+
+        # Benchmark-MACD per-position drawdown protection.  Its "red" state is
+        # computed here in the runner (the runner owns the benchmark series) and
+        # passed into the per-bar driver.  Independent of the entry-side regime
+        # gate, which lives in the SignalEngine (signal_engine.macd_exit_*).
+        pm_cfg = config["position_manager"]
+        self._macd_protect_enabled: bool = bool(pm_cfg.get("macd_protect_enabled", False))
+        self._macd_protect_fast: int = int(pm_cfg.get("macd_protect_fast", 3))
+        self._macd_protect_slow: int = int(pm_cfg.get("macd_protect_slow", 21))
+        self._macd_protect_signal: int = int(pm_cfg.get("macd_protect_signal", 3))
+        self._macd_protect_confirm_days: int = int(pm_cfg.get("macd_protect_confirm_days", 1))
 
         # Fail loudly if someone accidentally points wf_db at the live risk DB
         original_risk_db = Path(config["risk"]["db_path"]).resolve()
@@ -211,8 +223,19 @@ class WalkForwardRunner:
             "tickers_prepared": len(prepared_data),
         })
 
+        # Pre-compute the per-position benchmark-MACD "red" state for every date.
+        # Indexed by trading date (tz-naive), True when the signal line on the
+        # benchmark's daily low has been < 0 for macd_protect_confirm_days
+        # consecutive sessions.  Looked up per day in the exit loop and passed
+        # to the driver.  Empty (all-False) when the feature is disabled.
+        macd_protect_red = self._build_macd_protect_red(bench_full_df)
+
         for date in sim_dates:
             date_str = date.strftime("%Y-%m-%d")
+
+            # Per-position benchmark-MACD protection state for today (False when
+            # the feature is disabled or there is no benchmark bar for this date).
+            macd_red_today = bool(macd_protect_red.get(date.normalize(), False))
 
             # Reset the daily loss limit flag — mirrors live trading where it expires at midnight.
             rl_state.clear_trading_pause(self._wf_db_path)
@@ -350,6 +373,7 @@ class WalkForwardRunner:
                     signal_queue=ranked,
                     all_open_positions=open_positions,
                     trading_days=trading_days,
+                    benchmark_macd_red=macd_red_today,
                 )
                 result = advance.result
 
@@ -439,6 +463,42 @@ class WalkForwardRunner:
     # -----------------------------------------------------------------------
     # Private helpers
     # -----------------------------------------------------------------------
+
+    def _build_macd_protect_red(self, bench_df) -> pd.Series:
+        """Per-date boolean Series for the per-position MACD protection signal.
+
+        True on dates where the signal line (fast MACD on the benchmark's daily
+        LOW) has been < 0 for macd_protect_confirm_days consecutive sessions.
+        Indexed by tz-naive normalised date so the day loop can look each
+        simulation date up directly with .get(date, False).
+
+        Returns an empty Series when the feature is disabled or the benchmark
+        has too little history — `.get()` then yields the False default for
+        every day, so protection is simply inert.
+        """
+        if not self._macd_protect_enabled or bench_df is None:
+            return pd.Series(dtype=bool)
+        if len(bench_df) < self._macd_protect_slow + self._macd_protect_signal:
+            return pd.Series(dtype=bool)
+
+        signal_line = ind.macd_low_signal(
+            bench_df,
+            self._macd_protect_fast,
+            self._macd_protect_slow,
+            self._macd_protect_signal,
+        )
+        # Rolling all-negative test: sum of the boolean (signal < 0) over the
+        # confirmation window equals the window length only when every day in it
+        # is negative.  Warmup rows yield NaN → comparison False (correct: not
+        # enough history to confirm a red signal).
+        n = self._macd_protect_confirm_days
+        red = (signal_line < 0).rolling(n).sum() == n
+
+        idx = red.index
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        red.index = idx.normalize()
+        return red
 
     def _eligible_tickers(self, walker: DataFrameWalker, tickers: list[str]) -> list[str]:
         """Return tickers that have Parquet data loaded in the walker.

@@ -76,6 +76,11 @@ class SimPositionManager:
         self._tob_pct: float = float(config["costs"]["tob_pct"])
         self._max_open_risk_pct: float = float(config["risk"]["max_open_risk_pct"])
 
+        # Benchmark-MACD per-position drawdown protection.  The "red" state
+        # itself is computed by the runner (it owns the benchmark series) and
+        # passed into evaluate(); this flag only decides whether we act on it.
+        self._macd_protect_enabled: bool = bool(pm_cfg.get("macd_protect_enabled", False))
+
     # -----------------------------------------------------------------------
     # Public API
     # -----------------------------------------------------------------------
@@ -89,6 +94,7 @@ class SimPositionManager:
         config: dict,
         atr_value: float,
         trading_days: int = 0,
+        benchmark_macd_red: bool = False,
     ) -> ExitResult:
         """Evaluate one position for one bar. Returns an ExitResult.
 
@@ -101,6 +107,12 @@ class SimPositionManager:
         config    — live config dict (portfolio_value_stub kept current by runner).
         atr_value — ATR14 computed from the walker-truncated DataFrame.
         trading_days — number of trading sessions since entry (runner-computed).
+        benchmark_macd_red — True when the benchmark MACD protection signal is
+                    confirmed red for today (runner-computed).  When the feature
+                    is enabled this triggers the per-position drawdown protection:
+                    underwater positions are closed, winners have their stop
+                    ratcheted toward break-even.  Defaults False so replay paths
+                    (Report Generator) never trip it.
         """
         entry_price = float(position["entry_price"])
         stop_price  = float(position["stop_price"])
@@ -140,6 +152,26 @@ class SimPositionManager:
                                        trading_days, signal_queue,
                                        all_open_positions, config):
                 return self._make_exit(entry_price, bar_close, shares, "time_exit")
+
+        # --- Benchmark-MACD per-position drawdown protection ---
+        # Acts only when enabled and the benchmark signal is confirmed red today.
+        #   underwater (close <= entry) → close at the bar close ('macd_exit')
+        #   winning   (close >  entry)  → ratchet the stop up to (close − 1R),
+        #                                 capped at the cost floor, never lowered
+        # An underwater position cannot have an active trail (the trail stop sits
+        # above entry, so a sub-entry price would already have hit it), so the
+        # close branch only fires on not-yet-trailing positions.  For a trailing
+        # winner the cost-floor cap sits at/below the live trail, so the ratchet
+        # is a no-op and the trail stays in charge.  rps is the original risk per
+        # share for any not-yet-trailing position (its stop has not moved), so
+        # (close − rps) is exactly "one R below the current price".
+        if self._macd_protect_enabled and benchmark_macd_red:
+            if bar_close <= entry_price:
+                return self._make_exit(entry_price, bar_close, shares, "macd_exit")
+            floor     = pm.cost_floor(entry_price, shares, self._tob_pct)
+            candidate = round(min(bar_close - rps, floor), 4)
+            if candidate > new_stop:
+                new_stop = candidate
 
         return ExitResult(closed=False, new_stop=new_stop, trail_activated=trail_activated)
 

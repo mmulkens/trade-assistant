@@ -166,6 +166,17 @@ class SignalEngine:
         #   bear        : close < EMA200
         self._regime_ema_primary: int = se.get("regime_ema_primary", 200)
         self._regime_ema_secondary: int = se.get("regime_ema_secondary", 50)
+
+        # Benchmark MACD market-regime gate (computed on the benchmark's daily
+        # LOW).  When the signal line has been < 0 for macd_exit_confirm_days
+        # consecutive sessions the light is red and new entries are halted, in
+        # addition to the EMA regime classification above.  These are the same
+        # fast/slow/signal params the Report Generator's MACD panels read.
+        self._macd_exit_filter: bool = bool(se.get("macd_exit_filter", False))
+        self._macd_exit_fast: int = int(se.get("macd_exit_fast", 3))
+        self._macd_exit_slow: int = int(se.get("macd_exit_slow", 21))
+        self._macd_exit_signal: int = int(se.get("macd_exit_signal", 3))
+        self._macd_exit_confirm_days: int = int(se.get("macd_exit_confirm_days", 1))
         # RS slope lookback — used for VCP diagnostic computation (SE-38/SE-39)
         self._rs_slope_bars: int = se.get("rs_slope_bars", 10)
 
@@ -323,6 +334,15 @@ class SignalEngine:
                 )
 
             regime = self._market_regime(benchmark_df)
+            if self._benchmark_macd_red(benchmark_df):
+                self._logger.info({
+                    "event": "scan_complete",
+                    "tickers_scanned": 0,
+                    "signals_fired": 0,
+                    "regime": regime,
+                    "note": "benchmark_macd_red",
+                })
+                return []
             prepared = self.prepare(tickers_or_prepared, benchmark_df=benchmark_df)
             return self._scan_prepared(prepared, as_of_date=None, regime=regime, verbose=True)
 
@@ -344,6 +364,19 @@ class SignalEngine:
                 regime = "unknown"
             else:
                 regime = self._market_regime(benchmark_slice)
+
+            # MACD regime gate: halt all entries on a confirmed red benchmark
+            # signal (same effect as no strategy accepting the regime — return
+            # an empty signal list so the runner enters nothing this day).
+            if self._benchmark_macd_red(benchmark_slice):
+                self._logger.info({
+                    "event": "scan_complete",
+                    "tickers_scanned": 0,
+                    "signals_fired": 0,
+                    "regime": regime,
+                    "note": "benchmark_macd_red",
+                })
+                return []
 
             # verbose=False: suppress per-ticker skip debug logs during the WF day
             # loop. With 500+ tickers/day over 1000+ days this would write hundreds
@@ -384,6 +417,26 @@ class SignalEngine:
         if close < ema_secondary:
             return "weak_bull"
         return "strong_bull"
+
+    def _benchmark_macd_red(self, df: Optional[pd.DataFrame]) -> bool:
+        """Return True when the benchmark MACD regime gate is RED (halt entries).
+
+        Computes the fast MACD signal line on the benchmark's daily LOW and
+        returns True when it has been below zero for macd_exit_confirm_days
+        consecutive sessions.  This gate is independent of the EMA regime
+        classification and is ANDed with it: both must be bullish for entries
+        to proceed.  Returns False when the filter is disabled or there is not
+        enough benchmark history to compute the signal — i.e. it never blocks
+        on missing data, it only blocks on a confirmed red reading.
+        """
+        if not self._macd_exit_filter:
+            return False
+        if df is None or len(df) < self._macd_exit_slow + self._macd_exit_signal:
+            return False
+        signal_line = ind.macd_low_signal(
+            df, self._macd_exit_fast, self._macd_exit_slow, self._macd_exit_signal
+        )
+        return ind.sustained_negative(signal_line, self._macd_exit_confirm_days)
 
     def _scan_prepared(
         self,

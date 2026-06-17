@@ -62,6 +62,7 @@ def advance_one_bar(
     signal_queue: list,
     all_open_positions: list,
     trading_days: int,
+    benchmark_macd_red: bool = False,
 ) -> BarAdvance:
     """Advance one open position by one trading bar.
 
@@ -90,6 +91,11 @@ def advance_one_bar(
                        early — it only reconstructs the trail.
         all_open_positions — all open positions, for the open-risk gate.
         trading_days — trading sessions elapsed since entry.
+        benchmark_macd_red — True when the benchmark-MACD protection signal is
+                       confirmed red today; forwarded to evaluate() to trigger
+                       the per-position drawdown protection.  The Report
+                       Generator leaves this False (default) so a replay only
+                       reconstructs the trail and never injects a MACD exit.
 
     Returns a BarAdvance.
     """
@@ -118,6 +124,7 @@ def advance_one_bar(
         config=config,
         atr_value=atr_value,
         trading_days=trading_days,
+        benchmark_macd_red=benchmark_macd_red,
     )
 
     return BarAdvance(result=result, peak_updated=peak_updated, atr_value=atr_value)

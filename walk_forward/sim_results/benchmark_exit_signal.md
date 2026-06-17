@@ -334,6 +334,109 @@ signal_engine:
 - [x] Per-position analysis completed on Run 2 (90 trades, 50 affected positions)
 - [x] Conditional exit rule validated: +$11,153 improvement on sustained episodes
 - [x] N-day confirmation identified as required to eliminate noise episode false exits
-- [ ] Walk-forward simulation with conditional exit implemented
-- [ ] Sensitivity analysis on confirmation window (N = 3, 5, 7)
+- [x] Walk-forward simulation with conditional exit implemented (see Chapter 3)
+- [ ] Sensitivity analysis on confirmation window (N = 1, 3, 5, 7)
 - [ ] Integrated into main design doc
+
+---
+
+# Chapter 3 — Implementation
+
+The signal is wired into the walk-forward pipeline as **two independent,
+separately-toggleable mechanisms**, each with its own benchmark-MACD parameter
+set and its own consecutive-negative-day threshold (`N`). Both compute the same
+underlying indicator — the MACD signal line on the benchmark's daily **low** —
+but serve different roles and can be tuned apart.
+
+## Mechanism 1 — Market-regime gate (entry side)
+
+A green/red light on new entries. When the benchmark MACD signal line has been
+< 0 for `N` consecutive sessions, the light is **red** and no new positions are
+opened that day, *in addition to* the existing EMA200/EMA50 regime classification
+(both must be bullish to enter). It does not touch open positions — that is
+Mechanism 2's job.
+
+- **Where:** `SignalEngine._benchmark_macd_red()` ([signal_engine/engine.py](../../signal_engine/engine.py)),
+  called from both `scan()` paths. On a red day `scan()` returns an empty signal
+  list (same code path as "no strategy accepts the regime"), so the runner enters
+  nothing.
+- **Config:** `signal_engine.macd_exit_*` — these are the shared "general"
+  benchmark-MACD params (the Report Generator's MACD panels read the same
+  `macd_exit_fast/slow/signal`).
+
+```yaml
+signal_engine:
+  macd_exit_filter: true        # enable/disable the regime gate
+  macd_exit_fast: 3
+  macd_exit_slow: 21
+  macd_exit_signal: 3
+  macd_exit_confirm_days: 1     # N — red after this many consecutive negative days
+```
+
+Side effect to be aware of: on a red day the signal queue is empty, so the
+time-exit gate (which requires pending signals as an opportunity-cost proxy)
+cannot fire. This is benign — when the market is red there is no opportunity
+cost to time out a stalled position for, and Mechanism 2 handles the real risk.
+
+## Mechanism 2 — Per-position drawdown protection (exit side)
+
+When the (independently parameterised) benchmark signal is confirmed red, every
+open position is evaluated against the rule validated in Chapter 2, **refined**
+so winners are de-risked rather than merely held:
+
+| Position state at a red signal | Action |
+|---|---|
+| Underwater (`close ≤ entry`) | Close at the bar close, `exit_reason='macd_exit'` |
+| Winning (`close > entry`) | Ratchet stop up to `min(close − 1R, cost_floor)`, never lowered |
+
+The ratchet re-anchors the stop to one R below the *current* price (capped at
+break-even), so protection scales with the cushion the position has built:
+
+- +0.4R → stop moves from −1.0R to **−0.6R** (remaining risk cut by 40%)
+- +1.3R → `−1R + 1.3R = +0.3R`, capped at cost floor → **break-even**
+- already trailing (≥ `trail_trigger_r`) → **no-op**: the cost-floor cap sits
+  at/below the live trail, so the trail stays in charge
+
+The two branches never collide: an underwater position cannot have an active
+trail (the trail stop sits above entry, so a sub-entry price would already have
+hit it), so the close branch only fires on not-yet-trailing positions, where
+`risk_per_share` is still the original 1R.
+
+- **Where:** computed in `SimPositionManager.evaluate()`
+  ([walk_forward/sim_pm.py](../../walk_forward/sim_pm.py)) after the stop/trail
+  block; the per-day red state is precomputed in
+  `WalkForwardRunner._build_macd_protect_red()` and threaded through
+  `driver.advance_one_bar()` ([walk_forward/driver.py](../../walk_forward/driver.py)).
+  The Report Generator passes the `benchmark_macd_red=False` default, so trail
+  replays for its charts are unaffected.
+- **Config:** `position_manager.macd_protect_*` — its own independent set.
+
+```yaml
+position_manager:
+  macd_protect_enabled: true
+  macd_protect_fast: 3
+  macd_protect_slow: 21
+  macd_protect_signal: 3
+  macd_protect_confirm_days: 1  # N — independent of the regime gate's N
+```
+
+## Shared primitives
+
+- `indicators.macd_low_signal(df, fast, slow, signal)` — MACD signal line on the
+  daily low.
+- `indicators.sustained_negative(series, days)` — the consecutive-negative-day
+  predicate both mechanisms threshold against (`days=1` = act immediately).
+
+## Defaults & how to A/B test
+
+Both mechanisms default to fast=3 / slow=21 / signal=3, **N=1** (act on the
+first negative day — no confirmation). To reproduce the Chapter 2 finding that
+confirmation matters, raise `confirm_days` (e.g. 5) and compare. To isolate one
+mechanism, disable the other via its `*_filter` / `*_enabled` flag.
+
+## Status (Chapter 3)
+
+- [x] Both mechanisms implemented and unit-checked (close / ratchet / cap / disabled / not-red)
+- [x] Regime gate verified red on 2026-02-27 → 03-06, green on 2025-12-01
+- [ ] Full walk-forward A/B vs the Run 2 baseline (40.15%) — **next run**
+- [ ] Confirmation-window sweep (N = 1, 3, 5, 7) once a baseline delta is known

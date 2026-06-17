@@ -55,6 +55,47 @@ def macd(
     return macd_line, signal_line, histogram
 
 
+def macd_low_signal(
+    df: pd.DataFrame,
+    fast: int = 3,
+    slow: int = 21,
+    signal_period: int = 3,
+) -> pd.Series:
+    """MACD signal line computed on the benchmark's daily LOW.
+
+    This is the "benchmark exit signal" used by two mechanisms — the market
+    regime gate (halts new entries) and the per-position drawdown protection
+    (closes underwater positions, ratchets winners' stops).  Both read the same
+    underlying indicator; only the parameters and the consecutive-day threshold
+    differ between them.
+
+    The LOW is used rather than the close because lows lead closes in downside
+    momentum, so the signal turns negative earlier in a developing sell-off.
+    Returns only the signal line (the 3rd MACD component is the one both
+    mechanisms threshold against zero).  See
+    walk_forward/sim_results/benchmark_exit_signal.md for the empirical basis.
+    """
+    _, signal_line, _ = macd(df["low"], fast, slow, signal_period)
+    return signal_line
+
+
+def sustained_negative(series: pd.Series, days: int) -> bool:
+    """True when the last `days` values of `series` are all strictly below zero.
+
+    The shared "red light" test for both benchmark-MACD mechanisms.  With
+    days=1 it fires the moment the latest reading goes negative (no
+    confirmation); higher values require a sustained run of negative readings,
+    filtering out single-day flickers.  Returns False when the series is shorter
+    than `days` (not enough history to confirm) or contains a NaN in the window.
+    """
+    if days < 1 or series is None or len(series) < days:
+        return False
+    tail = series.iloc[-days:]
+    if tail.isna().any():
+        return False
+    return bool((tail < 0).all())
+
+
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     """Average True Range using Wilder's smoothing (EWM with alpha = 1/period).
 
