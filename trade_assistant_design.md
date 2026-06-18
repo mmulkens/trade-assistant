@@ -49,14 +49,16 @@ Trade Assistant
     │         ├── Marketable limit orders
     │         └── Stop / target management
     │
-    ├── Position Manager     → ATR trail, cost floor, time-based exits, manual exit detection
+    ├── Position Manager     → drives the shared per-bar engine (driver.advance_one_bar):
+    │                          ATR trail, cost floor, time-based exits, MACD drawdown
+    │                          protection, manual exit detection
     │
     ├── Walk-Forward Simulator → strategy validation on historical data
     │         ├── DataFrame Walker      (cache interception, lookahead prevention for SimPM)
     │         ├── Signal Engine         (prepare() called once pre-loop; scan() per day)
     │         ├── Risk Layer            (reused unchanged, isolated state DB)
     │         ├── Sim Executor          (reused unchanged)
-    │         └── Sim Position Manager  (bar-by-bar exit simulation)
+    │         └── Sim Position Manager  (bar-by-bar exit engine; shared with live PM)
     │
     ├── Logging Layer        → JSON lines + SQLite analytics DB
     │
@@ -65,8 +67,9 @@ Trade Assistant
     │
     ├── Notification Layer   → Telegram
     │
-    └── Shared Utilities     → pure functions used by more than one component
-              └── utils/pm_math.py → ATR multiplier, cost floor, active stop (Position Manager + Sim PM)
+    └── Shared Utilities     → logic used by more than one component
+              └── walk_forward/driver.py + sim_pm.py → per-bar exit engine (live PM + WF + report replay)
+              └── utils/pm_math.py → ATR multiplier, cost floor, active stop, trail trigger
               └── utils/json_logger.py → called for writing logs
 ```
 
@@ -157,7 +160,7 @@ Complexity managed:
 **Decision: `^GSPC` (S&P 500) as primary benchmark**
 
 - Used for RS (Relative Strength) line calculation in the signal engine
-- Used for market regime filter — bull/bear determined by S&P 500 vs its 200-day EMA
+- Used for the market regime filter: new entries require **EMA50 > EMA200** on the S&P 500 (a bullish moving-average stack) **and** a green benchmark MACD regime (a fast MACD on the S&P 500 daily low — see Position Manager §H). A red MACD regime halts new entries and arms per-position drawdown protection
 - Natural benchmark for the primary US universe
 - If Euronext is activated as a supplementary universe, add `^STOXX50E` as a secondary benchmark for EU names only
 
@@ -550,6 +553,7 @@ The position manager handles all post-entry trade management: ATR trail calculat
 - Initial target (1:2 R:R) is the minimum expectation, not a ceiling
 - Goal: capture extended moves (1:5+) while protecting accumulated profit
 - The stop is the only planned exit mechanism — initial stop, cost floor, or ATR trail
+- During a red benchmark MACD regime, per-position drawdown protection may close a losing position early or ratchet a winner's stop (§H)
 - Manual exits by the user are detected and recorded as a distinct exit type
 
 ### B. Trail Trigger & Stop Floor
@@ -589,7 +593,7 @@ Per-stock ATR optimisation is a v3+ consideration once sufficient trade history 
 
 Default: **7 trading days.** Trail active = time limit ignored entirely.
 
-Time exit only fires when: signal queue non-empty **AND** open risk ≥ 6%.
+Time exit only fires when: signal queue non-empty **AND** open risk ≥ the open-risk cap (`max_open_risk_pct`).
 
 | Position State | Action | Rationale |
 |---|---|---|
@@ -625,9 +629,10 @@ Used if the automatic detection misses an edge case (e.g. corporate action, Gate
 
 | Exit Reason | Initiated By | Description |
 |---|---|---|
-| `trail_hit` | Bot | ATR trailing stop was triggered |
+| `trail_stop` | Bot | ATR trailing stop was triggered |
 | `stop_hit` | Bot | Initial or breakeven stop was triggered |
 | `time_exit` | Bot | Time-based exit conditions were met |
+| `macd_exit` | Bot | Red benchmark MACD regime + underwater + own daily-low MACD signal < 0 (§H) |
 | `manual` | User | Position closed directly via IBKR platform |
 
 > The trading diary distinguishes bot-managed exits from manual overrides. The tax report treats all exit types equally — only the financial data matters.
@@ -636,29 +641,44 @@ Used if the automatic detection misses an edge case (e.g. corporate action, Gate
 
 ```
 Position open
+    ├── Benchmark MACD regime RED (§H)
+    │       ├── Underwater AND own daily-low MACD signal < 0 → close (exit_reason: macd_exit)
+    │       └── Otherwise → keep; ratchet stop up to (close − 1R), capped at cost floor
     ├── Price hits 1:1.5 R
     │       ├── Stop → entry + costs (cost floor)
     │       └── ATR trail begins from running high
-    │               └── Trail stop hit → close entire position (exit_reason: trail_hit)
+    │               └── Trail stop hit → close entire position (exit_reason: trail_stop)
     ├── Time limit reached, trail NOT active
-    │       ├── Signal queue empty OR open risk < 6% → hold
-    │       └── Signal queue non-empty AND open risk ≥ 6%
+    │       ├── Signal queue empty OR open risk < cap → hold
+    │       └── Signal queue non-empty AND open risk ≥ cap
     │               ├── Within 20–30% of stop → close (exit_reason: time_exit)
     │               └── Otherwise → hold, stop manages exit
     ├── Stop hit at any point → close entire position (exit_reason: stop_hit)
     └── Position closed externally → detect + log (exit_reason: manual)
 ```
 
-### G. Shared Utility Module — pm_math.py
+### G. Shared Trade-Management Engine
 
-The following pure functions are extracted from the Position Manager into a shared utility module (`pm_math.py`) so they can be reused by the Walk-Forward Simulator's Sim Position Manager without duplication:
+Post-entry management is implemented **once** and shared by all three consumers — the live Position Manager, the Walk-Forward Simulator, and the Report Generator's chart replay — so live behaviour can never drift from what the backtests validate. Two layers:
 
-- `atr_multiplier(atr_pct, config)` — returns ATR trail multiplier based on volatility bucket classification
-- `cost_floor(entry_price, shares, tob_pct)` — returns minimum stop level covering round-trip transaction costs
-- `active_stop(cost_floor, atr_trail_stop)` — returns `max(cost_floor, atr_trail_stop)`
-- `atr_trail_level(running_high, atr_value, multiplier)` — returns `running_high - (atr_value × multiplier)`
+**Layer 1 — pure math (`utils/pm_math.py`):** stateless functions, no state/I/O, reused everywhere:
+- `atr_multiplier(...)`, `cost_floor(...)`, `active_stop(...)`, `atr_trail_level(...)`, `trail_trigger_reached(...)`, `stop_proximity_ratio(...)`
 
-`pm_math.py` contains only pure functions — no state, no I/O, no dependencies on other components. This is the general pattern for all shared utilities in the system: logic consumed by more than one component lives in a utility module owned by neither.
+**Layer 2 — per-bar orchestration (`walk_forward/driver.advance_one_bar` → `walk_forward/sim_pm.SimPositionManager.evaluate`):** updates the running peak, computes ATR14, then evaluates (in order) gap/intraday stop fills, trail trigger/advance, the time-based exit, and the per-position MACD protection (§H). It returns a **decision** (`closed` + price + reason, or an updated stop / trail-activation flag); the **caller persists it**.
+
+The live Position Manager's `run_eod()` feeds the engine (today's bar, the benchmark regime, the pending-signal queue) and persists the returned decision to `risk.db` plus fires Telegram notifications. The WF runner and the Report Generator drive the same `advance_one_bar`. **One code path, no duplication** — any change to exit/trail logic moves simulation and live together (this is a standing rule: WF behaviour and the live PM must stay in sync).
+
+### H. Benchmark MACD Regime & Per-Position Drawdown Protection
+
+A fast MACD computed on the **benchmark's daily low** (default 3/21/3 EMAs; `signal_engine.macd_regime_*`) gives an early read on broad-market deterioration — lows lead closes on the downside. The signal line below **0** for `macd_regime_confirm_days` (default 1) marks a **red regime**.
+
+**Entry side (Signal Engine):** new entries require EMA50 > EMA200 **and** a green MACD regime; a red regime halts new entries.
+
+**Exit side (Position Manager, per position):** while the regime is red, each open position is evaluated daily:
+- **Close** (`exit_reason: macd_exit`) only if it is **underwater** (close ≤ entry) **and** its **own** daily-low MACD signal (default 3/21/3; `position_manager.macd_protect_*`) is **< 0** — i.e. both the market *and* the stock's own trend have rolled over.
+- Otherwise **keep**, and ratchet the stop up to `(close − 1R)` capped at the cost floor (never lowered) — de-risking winners without ejecting them.
+
+The rule is **stateless** — it decides from today's state only, with no profit-at-flip "grandfathering" — so the live bot reproduces it across daily restarts without persisting any per-episode memory. Empirical basis and A/B results: `walk_forward/sim_results/benchmark_exit_signal.md` and `macd_protection_ab_2026-06-17.md`.
 
 ---
 

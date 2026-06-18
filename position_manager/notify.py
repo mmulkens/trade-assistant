@@ -154,6 +154,40 @@ def send_time_exit_hold(
     _send(text, bot_token, chat_id, logger)
 
 
+def send_position_exit(
+    ticker: str,
+    close_price: float,
+    reason: str,
+    gross_pnl: float,
+    net_pnl: float,
+    bot_token: str,
+    chat_id: str,
+    logger: Logger,
+) -> None:
+    """Notify when the daily cycle closes a position (any bot-initiated reason).
+
+    Covers every exit the shared driver can decide — stop_hit, trail_stop,
+    time_exit, macd_exit — in one message.  'reason' is shown verbatim so the
+    operator sees exactly which rule fired.
+    """
+    labels = {
+        "stop_hit":   "🛑 STOP HIT",
+        "trail_stop": "🛑 TRAIL STOP",
+        "time_exit":  "⏱️ TIME EXIT",
+        "macd_exit":  "🛡️ MACD PROTECTION",
+    }
+    head = labels.get(reason, f"EXIT ({reason})")
+    pnl_sign = "+" if net_pnl >= 0 else "−"
+    gross_sign = "+" if gross_pnl >= 0 else "−"
+    text = (
+        f"{head} · {ticker}\n"
+        f"Closed at €{close_price:,.2f}\n"
+        f"Gross P&L: {gross_sign}€{abs(gross_pnl):,.2f}  |  "
+        f"Net P&L: {pnl_sign}€{abs(net_pnl):,.2f}"
+    )
+    _send(text, bot_token, chat_id, logger)
+
+
 def send_manual_exit(
     ticker: str,
     close_price: float,

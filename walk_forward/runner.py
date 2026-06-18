@@ -228,20 +228,12 @@ class WalkForwardRunner:
         # Pre-compute the benchmark MACD regime ("red") state for every date —
         # the trigger for per-position protection (see _build_regime_red).
         regime_red = self._build_regime_red(bench_full_df)
-        prev_regime_red = False
-        # ticker -> was the position in profit at the green->red flip?  Such
-        # positions are "grandfathered": never closed by the MACD protection for
-        # the rest of that red episode (rule: profit-at-flip is always kept).
-        grandfathered: dict[str, bool] = {}
 
         for date in sim_dates:
             date_str = date.strftime("%Y-%m-%d")
 
-            # Benchmark MACD regime for today + green->red flip detection.
+            # Benchmark MACD regime for today (per-position protection trigger).
             regime_red_today = bool(regime_red.get(date.normalize(), False))
-            regime_flip = regime_red_today and not prev_regime_red
-            if not regime_red_today:
-                grandfathered.clear()   # episode over — reset protection state
 
             # Reset the daily loss limit flag — mirrors live trading where it expires at midnight.
             rl_state.clear_trading_pause(self._wf_db_path)
@@ -366,14 +358,6 @@ class WalkForwardRunner:
                 current_price = float(today_bar["close"])
                 trading_days  = self._count_trading_days(pos, date, sim_dates)
 
-                # Grandfather snapshot: on the green->red flip day, a position
-                # that is in profit (close > entry) is protected from the MACD
-                # exit for the whole red episode.  The flag persists until the
-                # regime returns green (grandfathered.clear() above).
-                if regime_flip:
-                    grandfathered[ticker] = current_price > float(pos["entry_price"])
-                is_grandfathered = grandfathered.get(ticker, False) if regime_red_today else False
-
                 # Shared per-bar driver: updates pos['peak_price'] in-memory,
                 # computes ATR14, and runs the SimPositionManager evaluation.
                 # The Report Generator drives this same function to replay the
@@ -388,7 +372,6 @@ class WalkForwardRunner:
                     all_open_positions=open_positions,
                     trading_days=trading_days,
                     regime_red=regime_red_today,
-                    grandfathered=is_grandfathered,
                 )
                 result = advance.result
 
@@ -454,7 +437,6 @@ class WalkForwardRunner:
 
             # Advance D-1 tracker for the next iteration's scan and signal_date.
             prev_date_str = date_str
-            prev_regime_red = regime_red_today
 
         # =======================================================================
         # Simulation complete — positions still open are left as-is (exit_date=NULL).

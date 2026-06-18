@@ -97,7 +97,7 @@ signal_engine:
   # panels read them too.  Per-position protection has its own independent set
   # (position_manager.macd_protect_*).  Empirical basis + design:
   # walk_forward/sim_results/benchmark_exit_signal.md
-  macd_regime_filter: false         # false = ignore the MACD regime gate entirely
+  macd_regime_filter: true          # false = ignore the MACD regime gate entirely
   macd_regime_fast: 3               # Fast EMA period (applied to daily low)
   macd_regime_slow: 21              # Slow EMA period (applied to daily low)
   macd_regime_signal: 3             # Signal-line EMA period (EMA of the MACD line)
@@ -228,7 +228,7 @@ position_manager:
   #                                     trailing are unaffected (the cap sits below
   #                                     the live trail).  See benchmark_exit_signal.md
   #                                     (Chapter 2) for the empirical basis.
-  macd_protect_enabled: false     # false = no per-position MACD protection
+  macd_protect_enabled: true      # false = no per-position MACD protection
   macd_protect_fast: 3            # Fast EMA period (applied to daily low)
   macd_protect_slow: 21           # Slow EMA period (applied to daily low)
   macd_protect_signal: 3          # Signal-line EMA period (EMA of the MACD line)

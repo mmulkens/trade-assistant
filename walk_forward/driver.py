@@ -63,7 +63,6 @@ def advance_one_bar(
     all_open_positions: list,
     trading_days: int,
     regime_red: bool = False,
-    grandfathered: bool = False,
 ) -> BarAdvance:
     """Advance one open position by one trading bar.
 
@@ -98,9 +97,6 @@ def advance_one_bar(
                        is computed here and forwarded to evaluate() as the exit
                        condition.  The Report Generator leaves this False
                        (default) so a replay only reconstructs the trail.
-        grandfathered — True when this position was in profit at the green->red
-                       flip; such positions are never closed by the MACD
-                       protection for the rest of that red episode.
 
     Returns a BarAdvance.
     """
@@ -147,7 +143,6 @@ def advance_one_bar(
         trading_days=trading_days,
         regime_red=regime_red,
         own_macd_negative=own_macd_negative,
-        grandfathered=grandfathered,
     )
 
     return BarAdvance(result=result, peak_updated=peak_updated, atr_value=atr_value)

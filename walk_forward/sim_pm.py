@@ -96,7 +96,6 @@ class SimPositionManager:
         trading_days: int = 0,
         regime_red: bool = False,
         own_macd_negative: bool = False,
-        grandfathered: bool = False,
     ) -> ExitResult:
         """Evaluate one position for one bar. Returns an ExitResult.
 
@@ -113,10 +112,8 @@ class SimPositionManager:
                     protection trigger).
         own_macd_negative — True when THIS position's own daily-low MACD signal
                     is negative (driver-computed; only meaningful when regime_red).
-        grandfathered — True when this position was in profit at the green->red
-                    flip and is therefore immune to the MACD exit for the episode.
-                    All three default False so replay paths (Report Generator)
-                    never trip the protection.
+                    Both default False so replay paths (Report Generator) never
+                    trip the protection.
         """
         entry_price = float(position["entry_price"])
         stop_price  = float(position["stop_price"])
@@ -159,8 +156,7 @@ class SimPositionManager:
 
         # --- Per-position MACD drawdown protection ---
         # Active only when the benchmark MACD regime is red.  A position is
-        # CLOSED only when ALL of:
-        #   - not grandfathered (was not in profit at the green->red flip), AND
+        # CLOSED only when BOTH:
         #   - underwater (close <= entry), AND
         #   - its OWN daily-low MACD signal is negative (driver-computed).
         # Otherwise it is KEPT — and kept positions have their stop ratcheted up
@@ -170,8 +166,11 @@ class SimPositionManager:
         # live trail), so it only meaningfully protects not-yet-trailing winners.
         # rps is the original risk per share for any not-yet-trailing position,
         # so (close − rps) is exactly "one R below the current price".
+        # Stateless by design (no profit-at-flip "grandfathering"): the decision
+        # uses only today's state, so the live PM reproduces it without persisting
+        # any per-episode memory across daily runs.
         if self._macd_protect_enabled and regime_red:
-            if (not grandfathered) and bar_close <= entry_price and own_macd_negative:
+            if bar_close <= entry_price and own_macd_negative:
                 return self._make_exit(entry_price, bar_close, shares, "macd_exit")
             floor     = pm.cost_floor(entry_price, shares, self._tob_pct)
             candidate = round(min(bar_close - rps, floor), 4)

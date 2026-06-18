@@ -2,25 +2,35 @@
 # manager.py — PositionManager: daily trade management orchestrator
 #
 # Responsibilities:
-#   - For each open position, run the daily EOD management cycle:
-#       1. Load OHLCV from the Parquet cache and determine current close price
-#       2. Update peak_price if a new high was set (PM-16)
-#       3. Calculate ATR14, volatility bucket, and ATR multiplier (PM-04/05)
-#       4. If trail not yet active: check whether the 1.5R trigger was reached;
-#          if so, activate trail, move stop to cost floor (PM-02/03)
-#       5. If trail already active: recalculate trail level and advance stop if
-#          it has moved higher — stop only ever rises (PM-06)
-#       6. If trail never activated: evaluate the time-based exit rule (PM-09–12)
+#   - For each open position, run the daily EOD management cycle by delegating to
+#     the SHARED per-bar engine — walk_forward.driver.advance_one_bar(), which
+#     drives SimPositionManager.evaluate().  This is the exact same code the
+#     walk-forward simulator and the Report Generator run, so live management
+#     reproduces what every backtest validated (trail, time-exit, gap-aware stop
+#     fills, and the per-position MACD drawdown protection).  This module's job is
+#     to FEED that engine (load the bar, regime, signal queue) and PERSIST its
+#     decision to risk.db + fire Telegram notifications — not to re-implement the
+#     trade-management logic.
+#   - Compute the benchmark MACD regime once per batch (_benchmark_regime_red),
+#     the trigger for the per-position protection.
 #   - Support CLI fallback for manual exit recording (PM-14):
 #       close_manual(ticker, close_price, note)
 #   - Submit stub stop orders to IBKR (Phase 1: log only; Phase 2: API call)
 #   - Detect externally-closed positions via ib_insync (Phase 2 stub)
+#
+# Why the shared engine:
+#   The trade-management logic must never diverge between simulation and live.
+#   Keeping one implementation (the driver) means a change validated in a WF run
+#   is automatically the live behaviour — see the feedback_wf_live_sync note.
 #
 # Phase 1 constraints:
 #   - No IBKR connectivity: _submit_stop_order() logs instead of calling TWS
 #   - No real-time price feed: uses latest close from Parquet cache (yesterday's
 #     close for an EOD run, which is the correct input for swing trading)
 #   - _detect_manual_exits() is a no-op stub — CLI close is the fallback (PM-14)
+#   - State is stateless across runs by design: the MACD protection decides from
+#     today's data only (no profit-at-flip "grandfathering"), so no per-episode
+#     state needs persisting between daily batches.
 #
 # Operating mode:
 #   run_eod() is a batch function: processes every open position once per day
@@ -45,6 +55,8 @@ import pandas as pd
 
 from signal_engine import indicators
 from risk_layer import state as rl_state
+from walk_forward import driver
+from walk_forward.sim_pm import SimPositionManager
 
 from utils import pm_math as pm
 from . import state as pm_state
@@ -64,23 +76,36 @@ class PositionManager:
 
     def __init__(self, config: dict, logger: Logger) -> None:
         self._logger = logger
+        self._config = config
 
         # --- Config sections ---
-        pm = config["position_manager"]
-        self._trail_trigger_r: float = float(pm["trail_trigger_r"])     # default 1.5
-        self._time_limit_days: int = int(pm["time_limit_days"])         # default 7
-        self._atr_period: int = int(pm["atr_period"])                   # default 14
-        self._stop_proximity_pct: float = float(pm["stop_proximity_pct"])  # default 25
-        self._atr_buckets: dict = pm["atr_buckets"]
+        pm_cfg = config["position_manager"]
+        self._atr_period: int = int(pm_cfg["atr_period"])               # default 14
 
         self._tob_pct: float = float(config["costs"]["tob_pct"])         # 0.35
-        self._max_open_risk_pct: float = float(config["risk"]["max_open_risk_pct"])  # 6.0
         self._risk_db: str = config["risk"]["db_path"]
         self._signals_db: str = config["signal_engine"]["db_path"]
         self._cache_dir: str = config.get("data_fetcher", {}).get("cache_dir", "./cache")
 
         # Phase 1 stub: portfolio value from config (Phase 2: IBKR reqAccountSummary)
         self._portfolio_value: float = float(config["risk"]["portfolio_value_stub"])
+
+        # Shared trade-management engine — the SAME SimPositionManager.evaluate()
+        # the walk-forward simulator and the Report Generator drive (via
+        # walk_forward.driver.advance_one_bar).  Using it here means the live bot
+        # reproduces exactly what every backtest validated: trail, time-exit, and
+        # the per-position MACD protection all come from one code path.
+        self._sim = SimPositionManager(config)
+
+        # Benchmark MACD regime — the per-position protection trigger.  Same
+        # signal and params the SignalEngine uses to gate entries (macd_regime_*).
+        se = config["signal_engine"]
+        self._benchmark: str = se["benchmark"]
+        self._macd_protect_enabled: bool = bool(pm_cfg.get("macd_protect_enabled", False))
+        self._macd_regime_fast: int = int(se.get("macd_regime_fast", 3))
+        self._macd_regime_slow: int = int(se.get("macd_regime_slow", 21))
+        self._macd_regime_signal: int = int(se.get("macd_regime_signal", 3))
+        self._macd_regime_confirm_days: int = int(se.get("macd_regime_confirm_days", 1))
 
         # Telegram: notifications enabled only when both fields are non-empty
         notif = config.get("notifications", {})
@@ -113,9 +138,16 @@ class PositionManager:
             "open_positions": len(positions),
         })
 
+        # Batch-level inputs, computed once for every position today:
+        #   regime_red   — benchmark MACD regime (per-position protection trigger)
+        #   signal_queue — pending signals; only its length matters (time-exit
+        #                  gate fires only when there is an opportunity cost).
+        regime_red = self._benchmark_regime_red()
+        signal_queue = [None] * pm_state.count_pending_signals(self._signals_db)
+
         for pos in positions:
             try:
-                self._process_position(pos)
+                self._process_position(pos, positions, signal_queue, regime_red)
             except Exception as exc:
                 # A crash on one position must not abort all others.
                 # The exception is logged with the position context for debugging.
@@ -190,30 +222,26 @@ class PositionManager:
     # Per-position EOD management cycle
     # -----------------------------------------------------------------------
 
-    def _process_position(self, pos: dict) -> None:
-        """Run the full daily management cycle for one open position.
+    def _process_position(
+        self,
+        pos: dict,
+        all_open_positions: list,
+        signal_queue: list,
+        regime_red: bool,
+    ) -> None:
+        """Advance one open position by one EOD bar via the shared driver.
 
-        Decision flow (matches Section 11-F of trade_assistant_design.md):
-
-            1. Load OHLCV; skip if cache missing or insufficient history
-            2. Update peak_price if new high reached
-            3. Calculate ATR14, ATR%, volatility bucket, multiplier
-            4. If trail NOT active:
-                   a. Check trail trigger (1.5R threshold)
-                   b. If triggered: activate trail, move stop to max(cost_floor, atr_trail)
-                   c. If not triggered: evaluate time-based exit (PM-09–12)
-            5. If trail IS active:
-                   Recalculate ATR trail; advance stop if trail has risen
+        The decision logic — peak update, ATR, trail trigger/advance, time-exit,
+        and the per-position MACD protection — is the SAME
+        driver.advance_one_bar()/SimPositionManager.evaluate() the walk-forward
+        simulator and the Report Generator drive.  This method only PERSISTS the
+        driver's decision to risk.db and fires Telegram notifications, so live
+        management can never drift from what we validate in backtest.
         """
         ticker = pos["ticker"]
 
-        # -------------------------------------------------------------------
-        # Step 1 — Load OHLCV from Parquet cache
-        #
-        # We need at least atr_period + 1 bars to calculate a meaningful ATR.
-        # If the cache is missing or too short, skip this position and log a
-        # warning — it will be re-evaluated on the next EOD run.
-        # -------------------------------------------------------------------
+        # Need at least atr_period + 1 bars for a meaningful ATR; skip & retry
+        # next run if the cache is missing or too short.
         df = self._load_ohlcv(ticker)
         if df is None or len(df) < self._atr_period + 1:
             self._logger.warning({
@@ -223,144 +251,112 @@ class PositionManager:
             })
             return
 
-        # Current close price = the most recent bar in the Parquet cache
-        # (yesterday's close in a daily EOD run after today's data fetch).
         current_price = float(df["close"].iloc[-1])
-
-        # -------------------------------------------------------------------
-        # Step 2 — Update peak_price
-        #
-        # peak_price tracks the all-time high close since entry.  It drives
-        # the ATR trail anchor: trail_level = peak_price − (ATR × multiplier).
-        # A rising peak compresses the trail level upward (good); a falling
-        # price leaves peak_price unchanged (stop stays where it is).
-        # -------------------------------------------------------------------
         entry_date = self._parse_date(pos["opened_at"])
-        current_peak = float(pos["peak_price"] or pos.get("fill_price") or pos["entry_price"])
+        trading_days = self._count_trading_days_since_open(entry_date, df)
+        old_stop = float(pos["stop_price"])
 
-        if current_price > current_peak:
+        # One shared per-bar evaluation (mutates pos['peak_price'] in memory).
+        advance = driver.advance_one_bar(
+            sim=self._sim,
+            position=pos,
+            df=df,
+            config=self._config,
+            atr_period=self._atr_period,
+            signal_queue=signal_queue,
+            all_open_positions=all_open_positions,
+            trading_days=trading_days,
+            regime_red=regime_red,
+        )
+        result = advance.result
+
+        # Persist a new running-peak high (driver advanced it in-memory).
+        if advance.peak_updated:
             pm_state.update_peak_price(ticker, current_price, self._risk_db)
-            current_peak = current_price
             self._logger.info({
                 "event": "peak_price_updated",
                 "ticker": ticker,
-                "new_peak": current_peak,
+                "new_peak": current_price,
             })
 
         # -------------------------------------------------------------------
-        # Step 3 — ATR and volatility bucket
-        #
-        # ATR14 from the full OHLCV history (not just post-entry bars) so we
-        # have a stable, representative volatility estimate.  ATR% = ATR / price
-        # normalises across instruments of different price levels.
+        # Exit — persist the close (any reason: stop_hit / trail_stop /
+        # time_exit / macd_exit) and notify.
         # -------------------------------------------------------------------
-        atr_series = indicators.atr(df, period=self._atr_period)
-        current_atr = float(atr_series.iloc[-1])
-        atr_pct = current_atr / current_price * 100.0
-
-        bucket = pm.classify_volatility_bucket(
-            atr_pct,
-            self._atr_buckets["low_threshold_pct"],
-            self._atr_buckets["high_threshold_pct"],
-        )
-        multiplier = pm.atr_multiplier(bucket, self._atr_buckets)
-        cost_floor = pm.cost_floor(pos["entry_price"], pos["shares"], self._tob_pct)
-
-        self._logger.info({
-            "event": "position_evaluated",
-            "ticker": ticker,
-            "current_price": current_price,
-            "current_peak": current_peak,
-            "current_stop": pos["stop_price"],
-            "trail_triggered": bool(pos["trail_triggered"]),
-            "atr14": round(current_atr, 4),
-            "atr_pct": round(atr_pct, 3),
-            "volatility_bucket": bucket,
-            "atr_multiplier": multiplier,
-            "cost_floor": cost_floor,
-        })
-
-        trail_triggered = bool(pos["trail_triggered"])
-
-        # -------------------------------------------------------------------
-        # Step 4 — Trail not yet active: check trigger and time-based exit
-        # -------------------------------------------------------------------
-        if not trail_triggered:
-            self._handle_pre_trail(pos, current_price, current_peak, current_atr,
-                                   multiplier, cost_floor, bucket, atr_pct, df, entry_date)
+        if result.closed:
+            closed = pm_state.close_position_full(
+                ticker=ticker,
+                close_price=result.exit_price,
+                reason=result.exit_reason,
+                tob_pct=self._tob_pct,
+                bot_initiated=True,
+                db_path=self._risk_db,
+            )
+            if closed is None:
+                self._logger.warning({
+                    "event": "close_missed",
+                    "ticker": ticker,
+                    "note": "no open position found at close time",
+                })
+                return
+            self._logger.info({
+                "event": "position_closed",
+                "ticker": ticker,
+                "close_price": result.exit_price,
+                "reason": result.exit_reason,
+                "bot_initiated": True,
+                "trading_days": trading_days,
+                "gross_pnl": closed["gross_pnl"],
+                "net_pnl": closed["net_pnl"],
+                "exit_commission": closed["exit_commission"],
+                "gap_filled": result.gap_filled,
+            })
+            if self._notify_enabled:
+                notify.send_position_exit(
+                    ticker=ticker,
+                    close_price=result.exit_price,
+                    reason=result.exit_reason,
+                    gross_pnl=closed["gross_pnl"],
+                    net_pnl=closed["net_pnl"],
+                    bot_token=self._bot_token,
+                    chat_id=self._chat_id,
+                    logger=self._logger,
+                )
             return
 
         # -------------------------------------------------------------------
-        # Step 5 — Trail active: advance stop if trail has risen (PM-06)
+        # No exit — persist a raised stop and/or trail activation (stop only
+        # ever moves up; the driver already enforced that).
         # -------------------------------------------------------------------
-        self._handle_trail_update(pos, current_peak, current_atr, multiplier, cost_floor)
+        new_stop = result.new_stop
+        if new_stop > old_stop:
+            new_rps = float(pos["entry_price"]) - new_stop
+            new_risk_amount = max(0.0, int(pos["shares"]) * new_rps)
+            pm_state.update_position_stop(ticker, new_stop, new_rps, new_risk_amount, self._risk_db)
+            self._submit_stop_order(ticker, new_stop)
 
-    # -----------------------------------------------------------------------
-    # Sub-handlers (keep _process_position readable)
-    # -----------------------------------------------------------------------
-
-    def _handle_pre_trail(
-        self,
-        pos: dict,
-        current_price: float,
-        current_peak: float,
-        current_atr: float,
-        multiplier: float,
-        cost_floor: float,
-        bucket: str,
-        atr_pct: float,
-        df: pd.DataFrame,
-        entry_date: "datetime.date",
-    ) -> None:
-        """Handle positions where the trail has not yet been activated.
-
-        Two outcomes:
-            A. Trail trigger reached → activate trail, move stop, log + notify
-            B. Trail not yet reached → evaluate time-based exit rule (PM-09–12)
-        """
-        ticker = pos["ticker"]
-
-        # --- A. Check trail trigger ---
-        if pm.trail_trigger_reached(
-            current_price,
-            pos["entry_price"],
-            pos["risk_per_share"],
-            self._trail_trigger_r,
-        ):
-            trail_level = pm.atr_trail_level(current_peak, current_atr, multiplier)
-            new_stop = pm.active_stop(cost_floor, trail_level)
-
-            # Stop only moves up — if somehow the trail calc is below the
-            # existing stop (e.g. an unusually wide ATR on activation day),
-            # keep the existing stop rather than lowering it.
-            if new_stop <= pos["stop_price"]:
-                new_stop = pos["stop_price"]
-
-            # Guard: never set stop at or below zero
-            if new_stop > 0.0:
-                new_rps = pos["entry_price"] - new_stop
-                new_risk_amount = max(0.0, pos["shares"] * new_rps)
-                pm_state.update_position_stop(ticker, new_stop, new_rps, new_risk_amount, self._risk_db)
-
+        running_high = float(pos.get("peak_price") or current_price)
+        if result.trail_activated:
             pm_state.activate_trail(ticker, current_price, self._risk_db)
-
             self._logger.info({
                 "event": "trail_activated",
                 "ticker": ticker,
                 "trigger_price": current_price,
-                "cost_floor": cost_floor,
-                "atr_trail_level": trail_level,
                 "new_stop": new_stop,
-                "running_high": current_peak,
-                "volatility_bucket": bucket,
-                "atr_pct": round(atr_pct, 3),
+                "running_high": running_high,
             })
-
             if self._notify_enabled:
+                atr_pct = (advance.atr_value / current_price * 100.0) if current_price else 0.0
+                buckets = self._config["position_manager"]["atr_buckets"]
+                bucket = pm.classify_volatility_bucket(
+                    atr_pct,
+                    float(buckets["low_threshold_pct"]),
+                    float(buckets["high_threshold_pct"]),
+                )
                 notify.send_trail_activated(
                     ticker=ticker,
-                    entry_price=pos["entry_price"],
-                    cost_floor=cost_floor,
+                    entry_price=float(pos["entry_price"]),
+                    cost_floor=pm.cost_floor(float(pos["entry_price"]), int(pos["shares"]), self._tob_pct),
                     new_stop=new_stop,
                     current_price=current_price,
                     bucket=bucket,
@@ -369,187 +365,52 @@ class PositionManager:
                     chat_id=self._chat_id,
                     logger=self._logger,
                 )
-
-            # Phase 1 stub: log the stop order that would be submitted to IBKR
-            self._submit_stop_order(ticker, new_stop)
-            return
-
-        # --- B. Trail not triggered → time-based exit evaluation (PM-09) ---
-        trading_days = self._count_trading_days_since_open(entry_date, df)
-
-        self._logger.info({
-            "event": "time_exit_evaluation",
-            "ticker": ticker,
-            "trading_days": trading_days,
-            "time_limit_days": self._time_limit_days,
-            "trail_triggered": False,
-            "current_price": current_price,
-            "stop_price": pos["stop_price"],
-        })
-
-        if trading_days <= self._time_limit_days:
-            # Time limit not yet reached — nothing to do today
-            return
-
-        # Time limit exceeded — check PM-10 gate conditions
-        self._evaluate_time_exit(pos, current_price, trading_days)
-
-    def _handle_trail_update(
-        self,
-        pos: dict,
-        current_peak: float,
-        current_atr: float,
-        multiplier: float,
-        cost_floor: float,
-    ) -> None:
-        """Advance the ATR trail for a position that already has an active trail.
-
-        The stop only moves up (PM-06).  If the recalculated trail level is
-        lower than the current stop (can happen when ATR expands sharply on a
-        volatile session), the stop is left unchanged.
-        """
-        ticker = pos["ticker"]
-        current_stop = pos["stop_price"]
-
-        trail_level = pm.atr_trail_level(current_peak, current_atr, multiplier)
-        new_stop = pm.active_stop(cost_floor, trail_level)
-
-        if new_stop <= current_stop:
-            # Trail has not risen — no action needed today
+        elif new_stop > old_stop:
             self._logger.info({
-                "event": "trail_no_change",
+                "event": "trail_updated",
                 "ticker": ticker,
-                "current_stop": current_stop,
-                "recalculated_trail": trail_level,
-                "active_stop_candidate": new_stop,
-                "running_high": current_peak,
+                "old_stop": old_stop,
+                "new_stop": new_stop,
+                "running_high": running_high,
             })
-            return
+            if self._notify_enabled:
+                notify.send_trail_updated(
+                    ticker=ticker,
+                    old_stop=old_stop,
+                    new_stop=new_stop,
+                    running_high=running_high,
+                    atr_trail_level=new_stop,
+                    bot_token=self._bot_token,
+                    chat_id=self._chat_id,
+                    logger=self._logger,
+                )
 
-        # Stop advanced — update DB, log, notify, submit order
-        new_rps = pos["entry_price"] - new_stop
-        new_risk_amount = max(0.0, pos["shares"] * new_rps)
-        pm_state.update_position_stop(ticker, new_stop, new_rps, new_risk_amount, self._risk_db)
+    # -----------------------------------------------------------------------
+    # Benchmark regime (per-position MACD protection trigger)
+    # -----------------------------------------------------------------------
 
-        self._logger.info({
-            "event": "trail_updated",
-            "ticker": ticker,
-            "old_stop": current_stop,
-            "new_stop": new_stop,
-            "atr_trail_level": trail_level,
-            "running_high": current_peak,
-            "new_risk_amount": new_risk_amount,
-        })
+    def _benchmark_regime_red(self) -> bool:
+        """True when the benchmark MACD regime is red today.
 
-        if self._notify_enabled:
-            notify.send_trail_updated(
-                ticker=ticker,
-                old_stop=current_stop,
-                new_stop=new_stop,
-                running_high=current_peak,
-                atr_trail_level=trail_level,
-                bot_token=self._bot_token,
-                chat_id=self._chat_id,
-                logger=self._logger,
-            )
-
-        self._submit_stop_order(ticker, new_stop)
-
-    def _evaluate_time_exit(
-        self,
-        pos: dict,
-        current_price: float,
-        trading_days: int,
-    ) -> None:
-        """Evaluate PM-10/11/12 time-exit conditions after the time limit passes.
-
-        Exit fires only when ALL conditions are met (AND logic):
-            1. Signal queue non-empty   → opportunity cost exists (PM-10)
-            2. Open risk ≥ 6%           → position consumes constrained budget (PM-10)
-            3. Price within 25% of stop → stop likely incoming anyway (PM-11)
-
-        If any condition fails, the position is held and the rationale logged.
-        PM-12: never force-close at a loss on time alone — the stop manages that.
+        This is the trigger for the per-position MACD protection inside the
+        shared driver.  It uses the same daily-low MACD signal and macd_regime_*
+        params the SignalEngine uses to gate entries, so the live entry-halt and
+        the live exit-protection react to one consistent benchmark regime.
+        Returns False when protection is disabled or the benchmark cache is too
+        short to compute the signal.
         """
-        ticker = pos["ticker"]
-
-        # --- Condition 1: signal queue must be non-empty ---
-        pending = pm_state.count_pending_signals(self._signals_db)
-        if pending == 0:
-            self._log_time_hold(ticker, trading_days, "no_pending_signals",
-                                {"pending_signals": 0})
-            return
-
-        # --- Condition 2: open risk must be at or above the cap ---
-        open_risk_pct = pm_state.get_open_risk_pct(self._risk_db, self._portfolio_value)
-        if open_risk_pct < self._max_open_risk_pct:
-            self._log_time_hold(ticker, trading_days, "open_risk_below_cap",
-                                {"open_risk_pct": open_risk_pct,
-                                 "max_open_risk_pct": self._max_open_risk_pct})
-            return
-
-        # --- Condition 3: price must be near the stop ---
-        proximity = pm.stop_proximity_ratio(
-            current_price, pos["stop_price"], pos["entry_price"]
+        if not self._macd_protect_enabled:
+            return False
+        bench = self._load_ohlcv(self._benchmark)
+        if bench is None or len(bench) < self._macd_regime_slow + self._macd_regime_signal:
+            return False
+        signal_line = indicators.macd_low_signal(
+            bench,
+            self._macd_regime_fast,
+            self._macd_regime_slow,
+            self._macd_regime_signal,
         )
-        is_near_stop = proximity <= (self._stop_proximity_pct / 100.0)
-
-        self._logger.info({
-            "event": "time_exit_proximity_check",
-            "ticker": ticker,
-            "current_price": current_price,
-            "stop_price": pos["stop_price"],
-            "proximity_ratio": round(proximity, 4),
-            "threshold_ratio": round(self._stop_proximity_pct / 100.0, 4),
-            "near_stop": is_near_stop,
-        })
-
-        if not is_near_stop:
-            self._log_time_hold(ticker, trading_days, "not_near_stop",
-                                {"proximity_ratio": round(proximity, 4)})
-            return
-
-        # --- All conditions met: close the position ---
-        result = pm_state.close_position_full(
-            ticker=ticker,
-            close_price=current_price,
-            reason="time_exit",
-            tob_pct=self._tob_pct,
-            bot_initiated=True,
-            db_path=self._risk_db,
-        )
-        if result is None:
-            # Should not happen here but guard in case of a concurrent close
-            self._logger.warning({
-                "event": "time_exit_close_missed",
-                "ticker": ticker,
-                "note": "no open position found at close time",
-            })
-            return
-
-        self._logger.info({
-            "event": "position_closed",
-            "ticker": ticker,
-            "close_price": current_price,
-            "reason": "time_exit",
-            "bot_initiated": True,
-            "trading_days": trading_days,
-            "gross_pnl": result["gross_pnl"],
-            "net_pnl": result["net_pnl"],
-            "exit_commission": result["exit_commission"],
-        })
-
-        if self._notify_enabled:
-            notify.send_time_exit_fired(
-                ticker=ticker,
-                close_price=current_price,
-                trading_days=trading_days,
-                gross_pnl=result["gross_pnl"],
-                net_pnl=result["net_pnl"],
-                bot_token=self._bot_token,
-                chat_id=self._chat_id,
-                logger=self._logger,
-            )
+        return indicators.sustained_negative(signal_line, self._macd_regime_confirm_days)
 
     # -----------------------------------------------------------------------
     # OHLCV helpers
@@ -646,35 +507,6 @@ class PositionManager:
             it as exit_reason='manual', bot_initiated=False, using the fill
             price from the ib.fills() report.
         """
-
-    # -----------------------------------------------------------------------
-    # Logging helpers
-    # -----------------------------------------------------------------------
-
-    def _log_time_hold(
-        self,
-        ticker: str,
-        trading_days: int,
-        reason: str,
-        extra: dict,
-    ) -> None:
-        """Log a time-exit hold decision with its rationale (PM-17)."""
-        self._logger.info({
-            "event": "time_exit_hold",
-            "ticker": ticker,
-            "trading_days": trading_days,
-            "reason": reason,
-            **extra,
-        })
-        if self._notify_enabled:
-            notify.send_time_exit_hold(
-                ticker=ticker,
-                trading_days=trading_days,
-                hold_reason=reason,
-                bot_token=self._bot_token,
-                chat_id=self._chat_id,
-                logger=self._logger,
-            )
 
     # -----------------------------------------------------------------------
     # Utility
