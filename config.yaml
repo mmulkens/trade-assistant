@@ -45,7 +45,7 @@ costs:
 # -----------------------------------------------------------------------------
 data_fetcher:
   provider: 'yfinance'          # OHLCV data provider — 'yfinance' (default) or 'eodhd'
-  history_days: 800             # Calendar days of OHLCV history to fetch per ticker
+  history_days: 5000             # Calendar days of OHLCV history to fetch per ticker
                                  # 700 days ≈ 490 trading bars — extended for walk-forward simulation
                                  # (EMA200 warmup ~200 bars + meaningful simulation runway)
   workers: 8                    # Parallel threads per batch for fetching tickers
@@ -97,7 +97,7 @@ signal_engine:
   # panels read them too.  Per-position protection has its own independent set
   # (position_manager.macd_protect_*).  Empirical basis + design:
   # walk_forward/sim_results/benchmark_exit_signal.md
-  macd_regime_filter: true          # false = ignore the MACD regime gate entirely
+  macd_regime_filter: false         # false = ignore the MACD regime gate entirely
   macd_regime_fast: 3               # Fast EMA period (applied to daily low)
   macd_regime_slow: 21              # Slow EMA period (applied to daily low)
   macd_regime_signal: 3             # Signal-line EMA period (EMA of the MACD line)
@@ -118,7 +118,7 @@ signal_engine:
 
   # Stop price — applied after any strategy fires, shared geometry
   swing_low_period: 10            # Lookback bars for structural stop (lowest low)
-  stop_atr_multiplier: 2        # ATR floor: stop must be at least this many ATRs below entry
+  stop_atr_multiplier: 2.0      # ATR floor: stop must be at least this many ATRs below entry
   stop_hard_cap_pct: 12.0         # Maximum stop distance as % of entry price
 
   # Target price
@@ -180,7 +180,7 @@ signal_engine:
 
   # Gate 2 — Accumulation character: down-close volume / total volume
   down_vol_bars: 20               # Rolling window (bars) for accumulation character check
-  down_vol_share_max: 0.4        # <= 45% of volume on down-close days
+  down_vol_share_max: 0.40       # <= 40% of volume on down-close days
 
   # Gate 3 — Volume dry-up: recent avg volume / long-term avg volume
   pivot_dryup_bars: 4             # Recent window (bars) for supply-exhaustion check
@@ -228,7 +228,7 @@ position_manager:
   #                                     trailing are unaffected (the cap sits below
   #                                     the live trail).  See benchmark_exit_signal.md
   #                                     (Chapter 2) for the empirical basis.
-  macd_protect_enabled: true      # false = no per-position MACD protection
+  macd_protect_enabled: false     # false = no per-position MACD protection
   macd_protect_fast: 3            # Fast EMA period (applied to daily low)
   macd_protect_slow: 21           # Slow EMA period (applied to daily low)
   macd_protect_signal: 3          # Signal-line EMA period (EMA of the MACD line)

@@ -388,35 +388,33 @@ class SignalEngine:
     # -----------------------------------------------------------------------
 
     def _market_regime(self, df: pd.DataFrame) -> str:
-        """Classify the current market regime based on benchmark EMA alignment.
+        """Classify the current market regime from the benchmark EMA stack.
 
-        Returns one of three states:
-            'strong_bull'  close >= EMA_primary AND close >= EMA_secondary
-                           Both the long-term and intermediate trends are up.
+        Bullish regime when the faster EMA is above the slower EMA — a
+        moving-average stack / golden-cross trend filter:
+
+            'strong_bull'  EMA(secondary, 50) > EMA(primary, 200)
+                           The intermediate trend leads the long-term trend.
                            All current strategies (A, B, C, D) require this.
-            'weak_bull'    close >= EMA_primary, close < EMA_secondary
-                           Long-term trend intact but intermediate trend broken.
-                           Typical of late-stage bull corrections and relief rallies
-                           within a broader bear — the Dec 2022 false positive context.
-            'bear'         close < EMA_primary
-                           Long-term trend is down.  No current strategy is active.
+            'bear'         EMA(secondary, 50) <= EMA(primary, 200)
+                           No current strategy is active.
+
+        This replaced the earlier price-vs-both-EMAs test: the MA stack is a
+        slower, structural filter that does not flip on a single sharp close
+        above/below an EMA.  'weak_bull' is no longer produced (kept in the
+        strategy accepted_regimes contract for forward compatibility).
 
         Regime is computed on the benchmark (^GSPC) and is the same for all
         strategies on a given scan day.  Each strategy declares which regimes it
         accepts via its accepted_regimes class attribute.
         """
-        close = df["close"].iloc[-1]
-        ema_primary   = ind.ema(df["close"], self._regime_ema_primary).iloc[-1]
-        ema_secondary = ind.ema(df["close"], self._regime_ema_secondary).iloc[-1]
+        ema_primary   = ind.ema(df["close"], self._regime_ema_primary).iloc[-1]    # 200
+        ema_secondary = ind.ema(df["close"], self._regime_ema_secondary).iloc[-1]  # 50
 
         if not self._regime_filter:
             return "strong_bull"   # regime filter disabled → treat as always active
 
-        if close < ema_primary:
-            return "bear"
-        if close < ema_secondary:
-            return "weak_bull"
-        return "strong_bull"
+        return "strong_bull" if ema_secondary > ema_primary else "bear"
 
     def _benchmark_macd_red(self, df: Optional[pd.DataFrame]) -> bool:
         """Return True when the benchmark MACD regime gate is RED (halt entries).

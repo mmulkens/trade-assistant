@@ -62,7 +62,8 @@ def advance_one_bar(
     signal_queue: list,
     all_open_positions: list,
     trading_days: int,
-    benchmark_macd_red: bool = False,
+    regime_red: bool = False,
+    grandfathered: bool = False,
 ) -> BarAdvance:
     """Advance one open position by one trading bar.
 
@@ -91,11 +92,15 @@ def advance_one_bar(
                        early — it only reconstructs the trail.
         all_open_positions — all open positions, for the open-risk gate.
         trading_days — trading sessions elapsed since entry.
-        benchmark_macd_red — True when the benchmark-MACD protection signal is
-                       confirmed red today; forwarded to evaluate() to trigger
-                       the per-position drawdown protection.  The Report
-                       Generator leaves this False (default) so a replay only
-                       reconstructs the trail and never injects a MACD exit.
+        regime_red — True when the benchmark MACD regime is red today (the
+                       protection trigger, runner-computed).  When red and
+                       protection is enabled, the position's OWN daily-low MACD
+                       is computed here and forwarded to evaluate() as the exit
+                       condition.  The Report Generator leaves this False
+                       (default) so a replay only reconstructs the trail.
+        grandfathered — True when this position was in profit at the green->red
+                       flip; such positions are never closed by the MACD
+                       protection for the rest of that red episode.
 
     Returns a BarAdvance.
     """
@@ -115,6 +120,22 @@ def advance_one_bar(
     # Step 2 — ATR14 on the truncated history (no look-ahead past today)
     atr_value = float(ind.atr(df, atr_period).iloc[-1])
 
+    # Step 2b — position's OWN daily-low MACD, the per-position exit condition.
+    # Only needed (and only computed) when the regime is red and protection is
+    # on; otherwise it is irrelevant and skipped to save the EMA cost.
+    own_macd_negative = False
+    pm_cfg = config["position_manager"]
+    if regime_red and bool(pm_cfg.get("macd_protect_enabled", False)):
+        own_sig = ind.macd_low_signal(
+            df,
+            int(pm_cfg.get("macd_protect_fast", 3)),
+            int(pm_cfg.get("macd_protect_slow", 21)),
+            int(pm_cfg.get("macd_protect_signal", 3)),
+        )
+        own_macd_negative = ind.sustained_negative(
+            own_sig, int(pm_cfg.get("macd_protect_confirm_days", 1))
+        )
+
     # Step 3 — evaluate exits / trail / time-exit
     result = sim.evaluate(
         position=position,
@@ -124,7 +145,9 @@ def advance_one_bar(
         config=config,
         atr_value=atr_value,
         trading_days=trading_days,
-        benchmark_macd_red=benchmark_macd_red,
+        regime_red=regime_red,
+        own_macd_negative=own_macd_negative,
+        grandfathered=grandfathered,
     )
 
     return BarAdvance(result=result, peak_updated=peak_updated, atr_value=atr_value)

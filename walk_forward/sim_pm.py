@@ -94,7 +94,9 @@ class SimPositionManager:
         config: dict,
         atr_value: float,
         trading_days: int = 0,
-        benchmark_macd_red: bool = False,
+        regime_red: bool = False,
+        own_macd_negative: bool = False,
+        grandfathered: bool = False,
     ) -> ExitResult:
         """Evaluate one position for one bar. Returns an ExitResult.
 
@@ -107,12 +109,14 @@ class SimPositionManager:
         config    — live config dict (portfolio_value_stub kept current by runner).
         atr_value — ATR14 computed from the walker-truncated DataFrame.
         trading_days — number of trading sessions since entry (runner-computed).
-        benchmark_macd_red — True when the benchmark MACD protection signal is
-                    confirmed red for today (runner-computed).  When the feature
-                    is enabled this triggers the per-position drawdown protection:
-                    underwater positions are closed, winners have their stop
-                    ratcheted toward break-even.  Defaults False so replay paths
-                    (Report Generator) never trip it.
+        regime_red — True when the benchmark MACD regime is red today (the
+                    protection trigger).
+        own_macd_negative — True when THIS position's own daily-low MACD signal
+                    is negative (driver-computed; only meaningful when regime_red).
+        grandfathered — True when this position was in profit at the green->red
+                    flip and is therefore immune to the MACD exit for the episode.
+                    All three default False so replay paths (Report Generator)
+                    never trip the protection.
         """
         entry_price = float(position["entry_price"])
         stop_price  = float(position["stop_price"])
@@ -153,20 +157,21 @@ class SimPositionManager:
                                        all_open_positions, config):
                 return self._make_exit(entry_price, bar_close, shares, "time_exit")
 
-        # --- Benchmark-MACD per-position drawdown protection ---
-        # Acts only when enabled and the benchmark signal is confirmed red today.
-        #   underwater (close <= entry) → close at the bar close ('macd_exit')
-        #   winning   (close >  entry)  → ratchet the stop up to (close − 1R),
-        #                                 capped at the cost floor, never lowered
-        # An underwater position cannot have an active trail (the trail stop sits
-        # above entry, so a sub-entry price would already have hit it), so the
-        # close branch only fires on not-yet-trailing positions.  For a trailing
-        # winner the cost-floor cap sits at/below the live trail, so the ratchet
-        # is a no-op and the trail stays in charge.  rps is the original risk per
-        # share for any not-yet-trailing position (its stop has not moved), so
-        # (close − rps) is exactly "one R below the current price".
-        if self._macd_protect_enabled and benchmark_macd_red:
-            if bar_close <= entry_price:
+        # --- Per-position MACD drawdown protection ---
+        # Active only when the benchmark MACD regime is red.  A position is
+        # CLOSED only when ALL of:
+        #   - not grandfathered (was not in profit at the green->red flip), AND
+        #   - underwater (close <= entry), AND
+        #   - its OWN daily-low MACD signal is negative (driver-computed).
+        # Otherwise it is KEPT — and kept positions have their stop ratcheted up
+        # to (close − 1R), capped at the cost floor, never lowered.  The ratchet
+        # is a no-op for underwater positions (candidate falls below the stop)
+        # and for already-trailing winners (the cost-floor cap sits at/below the
+        # live trail), so it only meaningfully protects not-yet-trailing winners.
+        # rps is the original risk per share for any not-yet-trailing position,
+        # so (close − rps) is exactly "one R below the current price".
+        if self._macd_protect_enabled and regime_red:
+            if (not grandfathered) and bar_close <= entry_price and own_macd_negative:
                 return self._make_exit(entry_price, bar_close, shares, "macd_exit")
             floor     = pm.cost_floor(entry_price, shares, self._tob_pct)
             candidate = round(min(bar_close - rps, floor), 4)

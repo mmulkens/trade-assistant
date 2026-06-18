@@ -73,16 +73,18 @@ class WalkForwardRunner:
         self._cache_dir: str = config["data_fetcher"]["cache_dir"]
         self._atr_period: int = int(config["position_manager"]["atr_period"])
 
-        # Benchmark-MACD per-position drawdown protection.  Its "red" state is
-        # computed here in the runner (the runner owns the benchmark series) and
-        # passed into the per-bar driver.  Independent of the entry-side regime
-        # gate, which lives in the SignalEngine (signal_engine.macd_regime_*).
+        # Per-position MACD drawdown protection.  The TRIGGER is the benchmark
+        # MACD *regime* (signal_engine.macd_regime_*) turning red — the same
+        # signal that gates entries — computed here so the exit loop can react on
+        # day D.  The per-position CONDITION (the position's own daily-low MACD)
+        # is evaluated in the driver from position_manager.macd_protect_*.
         pm_cfg = config["position_manager"]
+        se_cfg = config["signal_engine"]
         self._macd_protect_enabled: bool = bool(pm_cfg.get("macd_protect_enabled", False))
-        self._macd_protect_fast: int = int(pm_cfg.get("macd_protect_fast", 3))
-        self._macd_protect_slow: int = int(pm_cfg.get("macd_protect_slow", 21))
-        self._macd_protect_signal: int = int(pm_cfg.get("macd_protect_signal", 3))
-        self._macd_protect_confirm_days: int = int(pm_cfg.get("macd_protect_confirm_days", 1))
+        self._macd_regime_fast: int = int(se_cfg.get("macd_regime_fast", 3))
+        self._macd_regime_slow: int = int(se_cfg.get("macd_regime_slow", 21))
+        self._macd_regime_signal: int = int(se_cfg.get("macd_regime_signal", 3))
+        self._macd_regime_confirm_days: int = int(se_cfg.get("macd_regime_confirm_days", 1))
 
         # Fail loudly if someone accidentally points wf_db at the live risk DB
         original_risk_db = Path(config["risk"]["db_path"]).resolve()
@@ -223,19 +225,23 @@ class WalkForwardRunner:
             "tickers_prepared": len(prepared_data),
         })
 
-        # Pre-compute the per-position benchmark-MACD "red" state for every date.
-        # Indexed by trading date (tz-naive), True when the signal line on the
-        # benchmark's daily low has been < 0 for macd_protect_confirm_days
-        # consecutive sessions.  Looked up per day in the exit loop and passed
-        # to the driver.  Empty (all-False) when the feature is disabled.
-        macd_protect_red = self._build_macd_protect_red(bench_full_df)
+        # Pre-compute the benchmark MACD regime ("red") state for every date —
+        # the trigger for per-position protection (see _build_regime_red).
+        regime_red = self._build_regime_red(bench_full_df)
+        prev_regime_red = False
+        # ticker -> was the position in profit at the green->red flip?  Such
+        # positions are "grandfathered": never closed by the MACD protection for
+        # the rest of that red episode (rule: profit-at-flip is always kept).
+        grandfathered: dict[str, bool] = {}
 
         for date in sim_dates:
             date_str = date.strftime("%Y-%m-%d")
 
-            # Per-position benchmark-MACD protection state for today (False when
-            # the feature is disabled or there is no benchmark bar for this date).
-            macd_red_today = bool(macd_protect_red.get(date.normalize(), False))
+            # Benchmark MACD regime for today + green->red flip detection.
+            regime_red_today = bool(regime_red.get(date.normalize(), False))
+            regime_flip = regime_red_today and not prev_regime_red
+            if not regime_red_today:
+                grandfathered.clear()   # episode over — reset protection state
 
             # Reset the daily loss limit flag — mirrors live trading where it expires at midnight.
             rl_state.clear_trading_pause(self._wf_db_path)
@@ -360,6 +366,14 @@ class WalkForwardRunner:
                 current_price = float(today_bar["close"])
                 trading_days  = self._count_trading_days(pos, date, sim_dates)
 
+                # Grandfather snapshot: on the green->red flip day, a position
+                # that is in profit (close > entry) is protected from the MACD
+                # exit for the whole red episode.  The flag persists until the
+                # regime returns green (grandfathered.clear() above).
+                if regime_flip:
+                    grandfathered[ticker] = current_price > float(pos["entry_price"])
+                is_grandfathered = grandfathered.get(ticker, False) if regime_red_today else False
+
                 # Shared per-bar driver: updates pos['peak_price'] in-memory,
                 # computes ATR14, and runs the SimPositionManager evaluation.
                 # The Report Generator drives this same function to replay the
@@ -373,7 +387,8 @@ class WalkForwardRunner:
                     signal_queue=ranked,
                     all_open_positions=open_positions,
                     trading_days=trading_days,
-                    benchmark_macd_red=macd_red_today,
+                    regime_red=regime_red_today,
+                    grandfathered=is_grandfathered,
                 )
                 result = advance.result
 
@@ -439,6 +454,7 @@ class WalkForwardRunner:
 
             # Advance D-1 tracker for the next iteration's scan and signal_date.
             prev_date_str = date_str
+            prev_regime_red = regime_red_today
 
         # =======================================================================
         # Simulation complete — positions still open are left as-is (exit_date=NULL).
@@ -464,34 +480,34 @@ class WalkForwardRunner:
     # Private helpers
     # -----------------------------------------------------------------------
 
-    def _build_macd_protect_red(self, bench_df) -> pd.Series:
-        """Per-date boolean Series for the per-position MACD protection signal.
+    def _build_regime_red(self, bench_df) -> pd.Series:
+        """Per-date boolean Series: True when the benchmark MACD regime is RED.
 
-        True on dates where the signal line (fast MACD on the benchmark's daily
-        LOW) has been < 0 for macd_protect_confirm_days consecutive sessions.
-        Indexed by tz-naive normalised date so the day loop can look each
-        simulation date up directly with .get(date, False).
+        Red = the benchmark daily-low MACD signal line has been < 0 for
+        macd_regime_confirm_days consecutive sessions — the same definition the
+        SignalEngine uses to gate entries.  Used here as the *trigger* for the
+        per-position protection in the exit loop (the per-position *condition* —
+        the stock's own MACD — is evaluated in the driver).
 
-        Returns an empty Series when the feature is disabled or the benchmark
-        has too little history — `.get()` then yields the False default for
-        every day, so protection is simply inert.
+        Indexed by tz-naive normalised date for direct .get(date, False) lookup.
+        Empty (all-False) when protection is disabled or history is too short.
         """
         if not self._macd_protect_enabled or bench_df is None:
             return pd.Series(dtype=bool)
-        if len(bench_df) < self._macd_protect_slow + self._macd_protect_signal:
+        if len(bench_df) < self._macd_regime_slow + self._macd_regime_signal:
             return pd.Series(dtype=bool)
 
         signal_line = ind.macd_low_signal(
             bench_df,
-            self._macd_protect_fast,
-            self._macd_protect_slow,
-            self._macd_protect_signal,
+            self._macd_regime_fast,
+            self._macd_regime_slow,
+            self._macd_regime_signal,
         )
         # Rolling all-negative test: sum of the boolean (signal < 0) over the
         # confirmation window equals the window length only when every day in it
         # is negative.  Warmup rows yield NaN → comparison False (correct: not
-        # enough history to confirm a red signal).
-        n = self._macd_protect_confirm_days
+        # enough history to confirm a red regime).
+        n = self._macd_regime_confirm_days
         red = (signal_line < 0).rolling(n).sum() == n
 
         idx = red.index
