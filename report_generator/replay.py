@@ -56,8 +56,7 @@ class ReplayResult:
     trail_trigger_date: Optional[pd.Timestamp] = None
     trail_trigger_price: Optional[float] = None
     hold_trading_days: int = 0              # bars held, entry→exit inclusive
-    # MACD (fast/slow/signal on daily LOW) over the chart window — bottom panel
-    macd_line: Optional[pd.Series] = None
+    # Market-regime MACD signal line (on daily LOW) over the chart window
     macd_signal: Optional[pd.Series] = None
 
 
@@ -171,17 +170,16 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
     end_i = min(len(df.index) - 1, df.index.searchsorted(exit_ts) + context_bars)
     window_df = df.iloc[start_i:end_i + 1]
 
-    # MACD on the stock's daily LOW for the bottom panel (config-driven periods;
-    # computed on full history so EMAs are warm, then sliced to the window).
+    # Market-regime MACD signal line on the stock's daily LOW for the bottom
+    # panel — same indicator the engine's regime gate uses (ind.macd_low_signal),
+    # config-driven periods, computed on full history then sliced to the window.
     se = config["signal_engine"]
-    macd_line, macd_signal, _ = ind.macd(
-        df["low"],
+    macd_signal = ind.macd_low_signal(
+        df,
         fast=int(se["macd_regime_fast"]),
         slow=int(se["macd_regime_slow"]),
         signal_period=int(se["macd_regime_signal"]),
-    )
-    macd_line = macd_line.reindex(window_df.index)
-    macd_signal = macd_signal.reindex(window_df.index)
+    ).reindex(window_df.index)
 
     return ReplayResult(
         window_df=window_df,
@@ -199,6 +197,5 @@ def replay_trade(trade: Trade, config: dict) -> ReplayResult:
         trail_trigger_date=trigger_date,
         trail_trigger_price=trigger_price,
         hold_trading_days=len(trade_dates),
-        macd_line=macd_line,
         macd_signal=macd_signal,
     )

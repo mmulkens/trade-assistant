@@ -108,16 +108,17 @@ def build_figure(trade: Trade, rep: ReplayResult, config: dict) -> go.Figure:
     """Build the annotated per-trade figure: price panel + ATR panel."""
     df = rep.window_df
     se = config["signal_engine"]
-    macd_title = (f"MACD ({se['macd_regime_fast']}/{se['macd_regime_slow']}/"
-                  f"{se['macd_regime_signal']} on low)")
+    macd_title = (f"Market Regime — MACD signal ({se['macd_regime_fast']}/"
+                  f"{se['macd_regime_slow']}/{se['macd_regime_signal']} on low)")
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04,
         row_heights=[0.78, 0.22],
         subplot_titles=(None, macd_title),
     )
 
-    # Regime shading on both panels, beneath everything else.
-    _add_regime_shading(fig, df.index, config, row="all", col=1)
+    # NOTE: regime shading is added at the END — plotly only attaches a
+    # row-targeted shape to an axis that already has a trace, so shading before
+    # any traces exist silently no-ops on a subplot.
 
     # --- ATR trail band (peak ↔ peak − multiplier×ATR) drawn first, underneath ---
     # Lower edge then upper edge with fill='tonexty' shades the envelope the trail
@@ -188,18 +189,17 @@ def build_figure(trade: Trade, rep: ReplayResult, config: dict) -> go.Figure:
         name="Peak high",
     ), row=1, col=1)
 
-    # --- MACD bottom panel (on the stock's daily low) ---
-    if rep.macd_line is not None:
-        fig.add_hline(y=0, line=dict(color="#bbbbbb", width=1), row=2, col=1)
-        # MACD line (MA difference) — thinner; signal line — thicker (per spec).
-        fig.add_trace(go.Scatter(
-            x=rep.macd_line.index, y=rep.macd_line.values, mode="lines",
-            line=dict(color="#5c6bc0", width=1.0), name="MACD line",
-        ), row=2, col=1)
+    # --- Market-regime MACD signal panel (signal line only, on stock's low) ---
+    if rep.macd_signal is not None:
         fig.add_trace(go.Scatter(
             x=rep.macd_signal.index, y=rep.macd_signal.values, mode="lines",
-            line=dict(color="#ef6c00", width=2.2), name="signal",
+            line=dict(color="#ef6c00", width=2.0), name="MACD signal",
         ), row=2, col=1)
+        fig.add_hline(y=0, line=dict(color="#bbbbbb", width=1), row=2, col=1, layer="below")
+
+    # Regime shading LAST: every row now has a trace, so the row-targeted
+    # shapes attach correctly (and layer='below' keeps them behind the data).
+    _add_regime_shading(fig, df.index, config, row="all", col=1)
 
     fig.update_layout(
         title=f"{trade.ticker} — {trade.entry_date} → {trade.exit_date or 'open'}",

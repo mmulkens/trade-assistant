@@ -84,7 +84,9 @@ There are two layers of trail logic and both are now shared:
 ### Per-trade diary (`diary.py`, RG-01/02/03)
 A self-contained HTML page per trade. The chart is a **2-panel** Plotly figure:
 - **Price panel:** candlesticks, entry/exit markers, initial-stop / cost-floor / target levels, the reconstructed stepped trail line, an **ATR trail band** (the envelope between the running peak and `peak − multiplier×ATR` the trail rides), the trail-trigger marker, the peak-high marker, and **market-regime background shading** (strong_bull / weak_bull / bear, classified from the benchmark exactly as `engine._market_regime` does).
-- **MACD panel:** the fast MACD on the stock's daily **low** (`macd_regime_fast`/`slow`/`signal`, default 3/21/3) — thin MACD line + thicker signal line + zero line. Same indicator the benchmark exit signal uses (see `walk_forward/sim_results/benchmark_exit_signal.md`).
+- **Market Regime (MACD) panel:** the regime-gate MACD **signal line** on the stock's daily **low** (`macd_regime_fast`/`slow`/`signal`, default 3/21/3) + zero line. Same indicator (`ind.macd_low_signal`) the engine's regime gate uses (see `walk_forward/sim_results/benchmark_exit_signal.md`).
+
+> Plotly gotcha: on a `make_subplots` figure, `add_vrect`/`add_hline` with `row=`/`col=` only render if that row **already has a trace** — so all regime/zero-line shading is applied *after* the traces are added, not before (otherwise it silently no-ops).
 - **Signal metadata:** strategy, conviction, liquidity, run_type, ISIN.
 - **Timeline:** entry → trail trigger → exit, hold in trading days, peak high.
 - **Financials:** prices, shares, initial/final stop, gross P&L, costs, net P&L.
@@ -106,10 +108,11 @@ One CSV per calendar year, filtered on the **exit** year (the taxable event):
 ### Trade book (`book.py`)
 `book` renders an entire run into one self-contained folder `reports/<run>/`:
 - `index.html` — the **overview page**:
-  - A 3-panel figure: **equity curve** with entry ▲ / exit ▼ markers and a normalized **buy-&-hold benchmark** overlay; a muted **drawdown / underwater** panel; a **benchmark MACD exit-signal** panel (MACD on ^GSPC daily low + signal line + zero — signal < 0 is the sustained-downside flag) — all regime-shaded.
-  - **R-multiple distribution** histogram (0.2R bins) and **net P&L by month** bars.
+  - A 3-panel figure: **equity curve** with entry ▲ / exit ▼ markers and a normalized **buy-&-hold benchmark** overlay; a clean **drawdown / underwater** line; a **benchmark Market Regime** panel (MACD signal on ^GSPC daily low + zero, with **orange shading where signal < 0** = entries-halted) — all green/amber/red regime-shaded.
+  - A **trade timeline** — lane-packed swimlanes (non-overlapping trades share a lane), bars green/red by outcome, regime-shaded.
+  - **R-multiple distribution** histogram (0.5R bins) and **net P&L by month** bars.
   - **Performance** and **Cost Analysis** cards (gross→net, total costs, turnover, cost % of turnover, costs as % of gross), plus open-at-end positions.
-  - A **trade-history table** with a chronological sequence id and alternating row shading, where every row links to that trade's diary.
+  - A **sortable trade-history table** (click any header) with a chronological sequence id, alternating row shading, and rich columns (strategy, conviction, shares, gross, costs, net, R, exit reason); every ticker links to its diary.
 - `trade_<TICKER>_<entry>.html` — one diary per trade, generated **in parallel** with a process pool (`--workers`, default `min(8, cpu)`). ~90 diaries render in ~8s.
 
 Cost note: the sim models only Belgian TOB (`costs.tob_pct`, 0.35%/side → 0.70% round-trip on notional). IBKR commissions and slippage are not modelled, so live costs run higher. On a typical 80-trade run this TOB alone is ~21% of gross profit — surfaced in the Cost Analysis card.
