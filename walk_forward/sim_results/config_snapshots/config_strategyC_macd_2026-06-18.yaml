@@ -1,0 +1,314 @@
+# =============================================================================
+# Trade Assistant — Master Configuration
+# =============================================================================
+# All components read from this single file.
+# No magic numbers in code — every tunable value lives here.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Risk management (enforced by the Risk Layer)
+# -----------------------------------------------------------------------------
+risk:
+  max_position_risk_pct: 1.5    # Maximum % of total portfolio value risked on a single trade
+                                 # (entry price − stop price) × shares / portfolio value
+  max_open_risk_pct: 12.0       # Maximum total open risk across all positions combined
+                                 # Prevents over-exposure when multiple trades are open
+  daily_loss_limit_pct: 3.0     # If the portfolio loses this % in a single day, halt all
+                                 # new orders for the remainder of the session
+
+  # Phase 1 stub — replaced by IBKR reqAccountSummary (net liquidation value) in Phase 2
+  portfolio_value_stub: 100000.0  # Portfolio value used for all sizing until IBKR is wired (RL-04)
+
+  thin_size_multiplier: 0.5     # Thin instruments receive this fraction of the standard position
+                                 # size (RL-09) — 0.5 = half size for names with low liquidity
+
+  min_position_risk_pct: 0.5   # Minimum risk as % of portfolio for any single trade
+                                 # Prevents entering with a trivial position when only a small
+                                 # sliver of the 6% open-risk room remains (e.g. $300 on $100k)
+
+  db_path: './data/risk.db'     # SQLite database for open positions, realised P&L, system state
+
+
+# -----------------------------------------------------------------------------
+# Transaction costs (used by Order Executor for R:R validation)
+# -----------------------------------------------------------------------------
+costs:
+  tob_pct: 0.35                 # Belgian Tax on Stock Exchange Transactions (TOB), per side
+                                 # Applied to both entry and exit; currently 0.35% per transaction
+  min_rr_after_costs: 2.0       # Minimum reward:risk ratio required AFTER deducting costs
+                                 # Order Executor rejects trades that don't clear this threshold
+
+
+# -----------------------------------------------------------------------------
+# Data Fetcher
+# -----------------------------------------------------------------------------
+data_fetcher:
+  provider: 'yfinance'          # OHLCV data provider — 'yfinance' (default) or 'eodhd'
+  history_days: 5000             # Calendar days of OHLCV history to fetch per ticker
+                                 # 700 days ≈ 490 trading bars — extended for walk-forward simulation
+                                 # (EMA200 warmup ~200 bars + meaningful simulation runway)
+  workers: 8                    # Parallel threads per batch for fetching tickers
+  batch_size: 16                # Tickers per batch; pause_seconds applied between batches
+                                 # Keeps Yahoo Finance from rate-limiting the requests
+  batch_pause_seconds: 1        # Seconds to wait between batches
+  cache_dir: './cache'          # Directory for Parquet files (one file per ticker)
+  max_retries: 3                # Retry attempts per ticker on transient fetch errors
+  retry_backoff_seconds: 1.0    # Base wait between retries; multiplied by attempt number
+
+
+# -----------------------------------------------------------------------------
+# Signal Engine
+# -----------------------------------------------------------------------------
+signal_engine:
+
+  # --- Active strategies (loaded dynamically; override with --strategies flag on WF CLI) ---
+  active_strategies: [strategy_a, strategy_b, strategy_c, strategy_d]
+
+
+  # ---------------------------------------------------------------------------
+  # Market regime
+  # ---------------------------------------------------------------------------
+  # The engine classifies the S&P 500 into three states each scan day and passes
+  # the result to every strategy.  Each strategy declares which states it accepts
+  # via its accepted_regimes class attribute — the engine never hard-blocks globally.
+  #
+  #   strong_bull  close >= EMA(regime_ema_primary) AND >= EMA(regime_ema_secondary)
+  #   weak_bull    close >= EMA(regime_ema_primary), below EMA(regime_ema_secondary)
+  #   bear         close < EMA(regime_ema_primary)
+  #
+  # All current strategies (A, B, C, D) require 'strong_bull'.
+  # A future ranging/mean-reversion strategy would declare {'weak_bull'} or
+  # {'weak_bull', 'bear'} in its accepted_regimes without changing anything here.
+
+  benchmark: '^GSPC'              # Yahoo Finance ticker for the regime benchmark (S&P 500)
+  regime_filter: true             # Set false to treat every day as strong_bull (WF experiments)
+  regime_ema_primary: 200         # bear if benchmark close is below this EMA
+  regime_ema_secondary: 50        # weak_bull if above primary but below this EMA
+                                   # Blocks entries during bear-market relief rallies (e.g. Dec 2022)
+
+  # --- Benchmark MACD market-regime gate (green/red light for new entries) ---
+  # A fast MACD computed on the benchmark's daily LOW.  When the signal line has
+  # been < 0 for macd_regime_confirm_days consecutive sessions the light is RED and
+  # new entries are halted — in addition to the EMA regime filter above (both must
+  # be bullish to enter).  The LOW is used because lows lead closes in downside
+  # momentum, giving an earlier warning.  These three fast/slow/signal params are
+  # the single "general" benchmark-MACD definition: the Report Generator's MACD
+  # panels read them too.  Per-position protection has its own independent set
+  # (position_manager.macd_protect_*).  Empirical basis + design:
+  # walk_forward/sim_results/benchmark_exit_signal.md
+  macd_regime_filter: true          # false = ignore the MACD regime gate entirely
+  macd_regime_fast: 3               # Fast EMA period (applied to daily low)
+  macd_regime_slow: 21              # Slow EMA period (applied to daily low)
+  macd_regime_signal: 3             # Signal-line EMA period (EMA of the MACD line)
+  macd_regime_confirm_days: 1       # Signal must be < 0 for this many consecutive
+                                   # days before the light turns red (1 = act immediately)
+
+
+  # ---------------------------------------------------------------------------
+  # Common — shared across all strategies
+  # ---------------------------------------------------------------------------
+
+  # EMA chain (Guard A in engine._scan_one): 21 > 50 > 100 > 200 must be
+  # in bullish order before any strategy is evaluated on a given ticker.
+  ema_period: 21                  # Pullback anchor for Strategy A; part of chain for all
+
+  # ATR — Wilder's smoothing; used for stop-floor and position manager trail
+  atr_period: 14
+
+  # Stop price — applied after any strategy fires, shared geometry
+  swing_low_period: 10            # Lookback bars for structural stop (lowest low)
+  stop_atr_multiplier: 2.0      # ATR floor: stop must be at least this many ATRs below entry
+  stop_hard_cap_pct: 12.0         # Maximum stop distance as % of entry price
+
+  # Target price
+  min_rr_ratio: 2.0               # Minimum R:R for the technical target (entry + ratio × risk)
+
+  # Guard B: freefall rejection — catches crashes before lagging EMAs adjust
+  trend_drawdown_guard_pct: 30.0
+  trend_drawdown_period: 20
+
+  # Conviction annotation: 'elevated' if close within this % of 52-week high
+  near_52wk_high_pct: 5
+
+  # Liquidity classification (affects order type downstream)
+  liquidity_min_turnover: 1000000
+  liquidity_avg_days: 20
+
+  # Output
+  db_path: './data/signals.db'
+
+
+  # ---------------------------------------------------------------------------
+  # Strategy A — EMA Pullback
+  # ---------------------------------------------------------------------------
+  # Enters when price pulls back to the 21 EMA and MACD histogram turns up.
+  # Accepted regimes: strong_bull
+  # No additional params beyond Common above (ema_period: 21 is the anchor).
+
+
+  # ---------------------------------------------------------------------------
+  # Strategy B — 50-Day Breakout
+  # ---------------------------------------------------------------------------
+  # Enters on a fresh close above the 50-day highest high with MACD and volume.
+  # Accepted regimes: strong_bull
+
+  breakout_period: 50             # Lookback bars for highest-high breakout check
+
+  # MACD — shared with Strategy C; excluded from Strategy D by design
+  macd_fast: 12
+  macd_slow: 26
+  macd_signal_period: 9
+
+  breakout_volume_multiplier: 1.5 # Breakout bar must be >= this × 20-day avg volume
+
+  # RS line leadership filter: reject unless RS line is within this % of its
+  # own 52-week high.  Set to 100 to effectively disable.
+  rs_52wk_high_pct: 5
+
+
+  # ---------------------------------------------------------------------------
+  # Strategies C and D — VCP Quality Gates
+  # ---------------------------------------------------------------------------
+  # All four gates must pass for a Strategy C or D signal to fire.
+  # Accepted regimes: strong_bull
+
+  # Gate 1 — Structure compression: short-window range / long-window range
+  structure_short_bars: 5          # Terminal squeeze window (bars)
+  structure_long_bars: 20         # Full consolidation baseline window (bars)
+  structure_compression_max: 0.33  # Terminal window must be within 40% of full base range
+
+  # Gate 2 — Accumulation character: down-close volume / total volume
+  down_vol_bars: 20               # Rolling window (bars) for accumulation character check
+  down_vol_share_max: 0.33       # <= 40% of volume on down-close days
+
+  # Gate 3 — Volume dry-up: recent avg volume / long-term avg volume
+  pivot_dryup_bars: 4             # Recent window (bars) for supply-exhaustion check
+  pivot_dryup_baseline_bars: 20   # Long-term baseline window (bars)
+  pivot_dryup_max: 0.70           # Recent avg must be <= 70% of baseline
+
+  # Gate 4 — RS line leadership slope (proximity uses rs_52wk_high_pct above)
+  rs_slope_bars: 10               # RS slope must be >= 0 over this many bars
+
+  # Strategy C only: proximity to pivot
+  vcp_proximity_pct: 5            # Price must be within 5% below the 50-day pivot
+
+
+# -----------------------------------------------------------------------------
+# Position Manager
+# -----------------------------------------------------------------------------
+position_manager:
+  trail_trigger_r: 1.5          # Move stop to breakeven once profit reaches this multiple of
+                                 # initial risk (e.g. 1.5R profit → stop moves to entry)
+  time_limit_days: 28            # Exit any position that has not hit its target within this
+                                 # many trading days — prevents capital being tied up in stalled trades
+  atr_period: 14                # ATR period for trailing stop calculations (Wilder's)
+  stop_proximity_pct: 25        # If current price is within this % of the trailing stop,
+                                 # consider the position at risk and tighten monitoring
+
+  atr_buckets:                  # ATR-based trailing stop multipliers, tiered by volatility
+    low_threshold_pct: 1.5      # ATR% below this = low volatility bucket
+    high_threshold_pct: 3.0     # ATR% above this = high volatility bucket
+                                 # Between the two thresholds = medium volatility
+    low_multiplier: 1.5         # Trailing stop distance = low_multiplier × ATR  (tight trail)
+    medium_multiplier: 2.0      # Trailing stop distance for medium-volatility instruments
+    high_multiplier: 2.5        # Trailing stop distance = high_multiplier × ATR (loose trail)
+
+  # --- Benchmark MACD per-position drawdown protection ---
+  # Independent benchmark-MACD set (own fast/slow/signal + confirm days) so the
+  # per-position exit can be tuned separately from the market-regime gate
+  # (signal_engine.macd_regime_*).  Computed on the benchmark's daily LOW.
+  # When the signal line has been < 0 for macd_protect_confirm_days consecutive
+  # sessions, each open position is evaluated:
+  #   - underwater (close <= entry)  → closed at the bar close (exit_reason 'macd_exit')
+  #   - winning   (close >  entry)   → stop ratcheted up to (close − 1R), capped at
+  #                                     the cost floor, never lowered.  A position at
+  #                                     +0.4R moves its stop to −0.6R; at +1.3R the
+  #                                     cap pins it to break-even.  Positions already
+  #                                     trailing are unaffected (the cap sits below
+  #                                     the live trail).  See benchmark_exit_signal.md
+  #                                     (Chapter 2) for the empirical basis.
+  macd_protect_enabled: true      # false = no per-position MACD protection
+  macd_protect_fast: 3            # Fast EMA period (applied to daily low)
+  macd_protect_slow: 21           # Slow EMA period (applied to daily low)
+  macd_protect_signal: 3          # Signal-line EMA period (EMA of the MACD line)
+  macd_protect_confirm_days: 1    # Signal must be < 0 for this many consecutive
+                                   # days before protection acts (1 = act immediately)
+
+
+# -----------------------------------------------------------------------------
+# Order parameters
+# -----------------------------------------------------------------------------
+orders:
+  entry_buffer_pct: 0.5         # Buy limit price is set this % above the signal's entry_price
+                                 # Ensures the order fills on momentum without missing the move
+  stop_limit_band_pct: 0.4      # Stop-limit orders: limit price is set this % below the stop
+                                 # Provides a band so the limit doesn't prevent execution in
+                                 # fast-moving markets
+
+
+# -----------------------------------------------------------------------------
+# Watchlist sources
+# -----------------------------------------------------------------------------
+watchlist:
+  nasdaq100_file: './data_fetcher/tickers/nasdaq100.txt'        # Nasdaq-100 constituents (~99 tickers)
+  sp500_file: './data_fetcher/tickers/sp500.txt'                # S&P 500 constituents (~499 tickers)
+  russell2000_file: './data_fetcher/tickers/russell2000.txt'    # Russell 2000 constituents (~2000 tickers)
+  custom_file: './data_fetcher/tickers/custom.txt'              # Manually curated supplemental list
+  custom: []                    # Inline list — add tickers here for quick one-off additions
+                                 # e.g. custom: ['TSLA', 'SMCI']
+
+
+# -----------------------------------------------------------------------------
+# Sim Executor
+# -----------------------------------------------------------------------------
+sim_executor:
+  watch_poll_seconds: 10         # Polling interval in --watch mode (seconds)
+
+
+# -----------------------------------------------------------------------------
+# Notifications (Telegram)
+# -----------------------------------------------------------------------------
+notifications:
+  telegram_bot_token: ''        # Bot token from @BotFather — leave empty to disable notifications
+  telegram_chat_id: ''          # Target chat ID (your personal chat or a group)
+
+
+# -----------------------------------------------------------------------------
+# Walk-Forward Simulator
+# -----------------------------------------------------------------------------
+walk_forward:
+  wf_db_path: './data/wf_sim.db'  # SQLite database for simulation state (wf_runs, wf_positions,
+                                    # wf_signals, wf_equity_curve) and Risk Layer tables during a run
+  min_warmup_bars: 200              # Simulation skips days until benchmark has this many bars
+                                    # (EMA200 requires ~200 bars to be meaningful)
+  min_ticker_days: 700              # Tickers with fewer calendar days of cache are skipped
+  sim_start: '2018-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
+                                    # Leave blank or remove to derive from warmup bars.
+
+
+# -----------------------------------------------------------------------------
+# Report Generator (on-demand diaries, portfolio summary, tax export)
+# -----------------------------------------------------------------------------
+reporting:
+  report_dir: './reports'         # Output directory for generated HTML/CSV reports
+                                   # Per-trade diaries: <report_dir>/trade_<TICKER>_<ENTRY>.html
+                                   # Portfolio summary: <report_dir>/portfolio_summary.html
+                                   # Tax export:        <report_dir>/tax_<YEAR>.csv
+  chart_context_bars: 20          # Trading bars of OHLCV to show before entry and after exit
+                                   # on the per-trade chart, for visual context around the trade
+                                   #
+                                   # Data sources are NOT configured here — they are derived:
+                                   #   --source live → risk.db_path        (risk_positions)
+                                   #   --source sim  → walk_forward.wf_db_path (wf_positions)
+
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+logging:
+  log_dir: './logs'             # Directory for JSON-lines log files (one per component per day)
+                                 # Format: component_YYYY-MM-DD.jsonl
+  sqlite_path: './data/trading.db'  # SQLite database for trade analytics and position history
+                                     # Separate from signals.db which holds signal scan results
+  retain_days: 90               # Log files older than this many days are eligible for cleanup

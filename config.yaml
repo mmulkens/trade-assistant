@@ -176,11 +176,11 @@ signal_engine:
   # Gate 1 — Structure compression: short-window range / long-window range
   structure_short_bars: 5          # Terminal squeeze window (bars)
   structure_long_bars: 20         # Full consolidation baseline window (bars)
-  structure_compression_max: 0.35  # Terminal window must be within 40% of full base range
+  structure_compression_max: 0.33  # Terminal window must be within 40% of full base range
 
   # Gate 2 — Accumulation character: down-close volume / total volume
   down_vol_bars: 20               # Rolling window (bars) for accumulation character check
-  down_vol_share_max: 0.40       # <= 40% of volume on down-close days
+  down_vol_share_max: 0.33       # <= 40% of volume on down-close days
 
   # Gate 3 — Volume dry-up: recent avg volume / long-term avg volume
   pivot_dryup_bars: 4             # Recent window (bars) for supply-exhaustion check
@@ -283,7 +283,7 @@ walk_forward:
   min_warmup_bars: 200              # Simulation skips days until benchmark has this many bars
                                     # (EMA200 requires ~200 bars to be meaningful)
   min_ticker_days: 700              # Tickers with fewer calendar days of cache are skipped
-  sim_start: '2025-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
+  sim_start: '2018-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
                                     # Leave blank or remove to derive from warmup bars.
 
 
