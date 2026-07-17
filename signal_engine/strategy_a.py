@@ -44,7 +44,10 @@ class StrategyA:
     accepted_regimes: frozenset[str] = frozenset({"strong_bull"})
 
     def __init__(self, config: dict) -> None:
-        pass  # All parameters come from the engine; strategy_a has no config of its own
+        se = config.get("signal_engine", {})
+        self._vol_expansion_mult:   float = se.get("strategy_a_vol_expansion_mult",   1.3)
+        self._pullback_lookback:    int   = int(se.get("strategy_a_pullback_lookback", 8))
+        self._pullback_dryup_ratio: float = se.get("strategy_a_pullback_dryup_ratio", 0.85)
 
     @property
     def min_bars_required(self) -> int:
@@ -109,6 +112,41 @@ class StrategyA:
 
         if not (same_bar_recovery or prior_bar_recovery):
             return False, "strategy_a:no_ema21_touch_or_recovery"
+
+        # ---------------------------------------------------------------
+        # Volume gate 1 — expansion on the recovery bar
+        #
+        # The bar that completes the EMA21 recovery must carry above-average
+        # volume.  Institutional demand returning to a pullback shows up as
+        # a volume surge; a light recovery is weak and easily reversed.
+        # Baseline is the 20-bar average as of yesterday so today is not
+        # part of its own benchmark.
+        # ---------------------------------------------------------------
+        vol_today  = float(df["volume"].iloc[-1])
+        avg_vol_20 = float(df["volume"].iloc[-21:-1].mean())
+        if avg_vol_20 > 0 and vol_today < avg_vol_20 * self._vol_expansion_mult:
+            return False, "strategy_a:recovery_volume_weak"
+
+        # ---------------------------------------------------------------
+        # Volume gate 2 — dry-up on down days during the pullback
+        #
+        # Examine the N bars before today's recovery (the pullback window).
+        # Identify bars where price closed lower than the prior close — days
+        # with actual selling pressure.  Their average volume must be below
+        # the 20-bar baseline: sellers are exhausting supply, not distributing
+        # into the move.  Two or more down bars are required; fewer makes the
+        # sample too small to distinguish real distribution from noise.
+        # ---------------------------------------------------------------
+        lb            = self._pullback_lookback
+        window_closes = df["close"].iloc[-(lb + 1):-1]
+        prior_closes  = df["close"].shift(1).iloc[-(lb + 1):-1]
+        down_mask     = window_closes < prior_closes
+        down_vols     = df["volume"].iloc[-(lb + 1):-1][down_mask]
+
+        if len(down_vols) >= 2:
+            avg_down_vol = float(down_vols.mean())
+            if avg_down_vol >= avg_vol_20 * self._pullback_dryup_ratio:
+                return False, "strategy_a:pullback_distribution_detected"
 
         # ---------------------------------------------------------------
         # MACD histogram confirmation — "dark red to light red"

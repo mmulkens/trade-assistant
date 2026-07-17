@@ -16,6 +16,9 @@ __pycache__/
 venv/
 *.egg-info/
 
+# Reports
+reports/
+
 # IDE
 .vscode/
 .idea/

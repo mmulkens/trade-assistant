@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(python -c \"from signal_engine.engine import Signal; from datetime import datetime, timezone; Signal\\(instrument_id='X', ticker='X', direction='long', entry_price=1.0, stop_price=0.9, target_price=1.2, signal_type='breakout', liquidity_class='liquid', conviction='standard', signal_timestamp=datetime.now\\(timezone.utc\\), earnings_flag=None, stop_capped=False, swing_low_stop=0.9, atr_stop=0.9, stop_method='atr_floor', strategy_a_fired=False, strategy_b_fired=True, near_52wk_high=False, market_regime='strong_bull', rs_value=1.0, run_type='eod', signal_rank=1\\)\")",
+      "PowerShell(python -c \"import data_fetcher.fetcher\")",
+      "PowerShell(if \\($?\\) { \"IMPORT OK\" })",
+      "PowerShell(python --version)",
+      "PowerShell(python -c \"import typing, data_fetcher.fetcher as f; typing.get_type_hints\\(f.DataFetcher._fetch_with_retry\\)\")"
+    ]
+  }
+}

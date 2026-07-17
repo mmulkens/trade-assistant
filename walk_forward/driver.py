@@ -116,11 +116,12 @@ def advance_one_bar(
     # Step 2 — ATR14 on the truncated history (no look-ahead past today)
     atr_value = float(ind.atr(df, atr_period).iloc[-1])
 
+    pm_cfg = config["position_manager"]
+
     # Step 2b — position's OWN daily-low MACD, the per-position exit condition.
     # Only needed (and only computed) when the regime is red and protection is
     # on; otherwise it is irrelevant and skipped to save the EMA cost.
     own_macd_negative = False
-    pm_cfg = config["position_manager"]
     if regime_red and bool(pm_cfg.get("macd_protect_enabled", False)):
         own_sig = ind.macd_low_signal(
             df,
@@ -131,6 +132,13 @@ def advance_one_bar(
         own_macd_negative = ind.sustained_negative(
             own_sig, int(pm_cfg.get("macd_protect_confirm_days", 1))
         )
+
+    # Step 2c — Recent lows window for the N-day low trail (only sliced when
+    # the feature is enabled; the max window = intercept bars from config).
+    recent_lows = None
+    if bool(pm_cfg.get("trail_n_day_enabled", False)):
+        max_n = int(pm_cfg.get("trail_n_day_intercept", 15))
+        recent_lows = df["low"].iloc[-max_n:]
 
     # Step 3 — evaluate exits / trail / time-exit
     result = sim.evaluate(
@@ -143,6 +151,7 @@ def advance_one_bar(
         trading_days=trading_days,
         regime_red=regime_red,
         own_macd_negative=own_macd_negative,
+        recent_lows=recent_lows,
     )
 
     return BarAdvance(result=result, peak_updated=peak_updated, atr_value=atr_value)

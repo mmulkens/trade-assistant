@@ -81,6 +81,15 @@ class SimPositionManager:
         # passed into evaluate(); this flag only decides whether we act on it.
         self._macd_protect_enabled: bool = bool(pm_cfg.get("macd_protect_enabled", False))
 
+        # N-day low trailing stop.  When enabled, the trail distance is the
+        # lowest low over the last N bars, where N shrinks as R grows:
+        #   N = max(intercept - slope × (current_R - trail_trigger_r), floor)
+        # Falls back to ATR-bucket trail when disabled.
+        self._trail_n_day_enabled:   bool  = bool(pm_cfg.get("trail_n_day_enabled", False))
+        self._trail_n_day_intercept: int   = int(pm_cfg.get("trail_n_day_intercept", 15))
+        self._trail_n_day_slope:     float = float(pm_cfg.get("trail_n_day_slope", 2.0))
+        self._trail_n_day_floor:     int   = int(pm_cfg.get("trail_n_day_floor", 2))
+
     # -----------------------------------------------------------------------
     # Public API
     # -----------------------------------------------------------------------
@@ -96,6 +105,7 @@ class SimPositionManager:
         trading_days: int = 0,
         regime_red: bool = False,
         own_macd_negative: bool = False,
+        recent_lows: "pd.Series | None" = None,
     ) -> ExitResult:
         """Evaluate one position for one bar. Returns an ExitResult.
 
@@ -138,16 +148,19 @@ class SimPositionManager:
             return self._make_exit(entry_price, stop_price, shares, reason)
 
         # --- No stop hit; evaluate trail / time-exit ---
-        new_stop       = stop_price
+        new_stop        = stop_price
         trail_activated = False
+        current_r       = (bar_close - entry_price) / rps if rps > 0 else 0.0
 
         if trail_on:
             new_stop = self._advance_trail(entry_price, stop_price, peak_price,
-                                           atr_value, bar_close, shares)
+                                           atr_value, bar_close, shares,
+                                           current_r=current_r, recent_lows=recent_lows)
         else:
             if pm.trail_trigger_reached(bar_close, entry_price, rps, self._trail_trigger_r):
                 new_stop, trail_activated = self._activate_trail(
-                    entry_price, stop_price, peak_price, atr_value, bar_close, shares
+                    entry_price, stop_price, peak_price, atr_value, bar_close, shares,
+                    current_r=current_r, recent_lows=recent_lows
                 )
             elif self._time_exit_fires(bar_close, stop_price, entry_price,
                                        trading_days, signal_queue,
@@ -191,12 +204,17 @@ class SimPositionManager:
         atr_value: float,
         current_price: float,
         shares: int,
+        current_r: float = 0.0,
+        recent_lows: "pd.Series | None" = None,
     ) -> float:
         """Recalculate trail level; return new stop (never lower than current)."""
-        floor     = pm.cost_floor(entry_price, shares, self._tob_pct)
-        mult      = pm.atr_multiplier(self._bucket(atr_value, current_price), self._atr_buckets)
-        trail     = pm.atr_trail_level(peak_price, atr_value, mult)
-        candidate = pm.active_stop(floor, trail)
+        floor = pm.cost_floor(entry_price, shares, self._tob_pct)
+        if self._trail_n_day_enabled and recent_lows is not None and len(recent_lows) > 0:
+            candidate = self._n_day_low_level(current_r, recent_lows, floor)
+        else:
+            mult      = pm.atr_multiplier(self._bucket(atr_value, current_price), self._atr_buckets)
+            trail     = pm.atr_trail_level(peak_price, atr_value, mult)
+            candidate = pm.active_stop(floor, trail)
         return candidate if candidate > current_stop else current_stop
 
     def _activate_trail(
@@ -207,17 +225,40 @@ class SimPositionManager:
         atr_value: float,
         current_price: float,
         shares: int,
+        current_r: float = 0.0,
+        recent_lows: "pd.Series | None" = None,
     ) -> tuple[float, bool]:
         """Compute initial trail stop on activation day.
 
         Returns (new_stop, trail_activated=True).  Never lowers the existing stop.
         """
-        floor     = pm.cost_floor(entry_price, shares, self._tob_pct)
-        mult      = pm.atr_multiplier(self._bucket(atr_value, current_price), self._atr_buckets)
-        trail     = pm.atr_trail_level(peak_price, atr_value, mult)
-        candidate = pm.active_stop(floor, trail)
-        new_stop  = candidate if (candidate > current_stop and candidate > 0) else current_stop
+        floor = pm.cost_floor(entry_price, shares, self._tob_pct)
+        if self._trail_n_day_enabled and recent_lows is not None and len(recent_lows) > 0:
+            candidate = self._n_day_low_level(current_r, recent_lows, floor)
+        else:
+            mult      = pm.atr_multiplier(self._bucket(atr_value, current_price), self._atr_buckets)
+            trail     = pm.atr_trail_level(peak_price, atr_value, mult)
+            candidate = pm.active_stop(floor, trail)
+        new_stop = candidate if (candidate > current_stop and candidate > 0) else current_stop
         return new_stop, True
+
+    def _n_day_low_level(
+        self,
+        current_r: float,
+        recent_lows: pd.Series,
+        floor: float,
+    ) -> float:
+        """Trail candidate using the N-day lowest low, N shrinking with R.
+
+        N = max(intercept - slope × (current_R - trail_trigger_r), floor)
+        Anchors the full intercept at activation so the trail starts loose
+        and tightens as profits grow.  Always floored at the cost floor.
+        """
+        r_above_trigger = max(current_r - self._trail_trigger_r, 0.0)
+        n = max(int(self._trail_n_day_intercept - self._trail_n_day_slope * r_above_trigger),
+                self._trail_n_day_floor)
+        n_day_low = float(recent_lows.iloc[-n:].min())
+        return max(n_day_low, floor)
 
     # -----------------------------------------------------------------------
     # Time-exit gate (mirrors PM-09–12)
