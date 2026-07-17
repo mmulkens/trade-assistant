@@ -38,6 +38,8 @@ from datetime import date, timedelta
 from logging import Logger
 from typing import Optional
 
+import pandas as pd
+
 from . import cache as cache_store
 from .providers import BaseProvider
 

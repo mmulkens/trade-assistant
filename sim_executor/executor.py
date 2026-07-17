@@ -322,6 +322,8 @@ def _row_to_signal(row: sqlite3.Row) -> Signal:
         stop_method=row["stop_method"],
         strategy_a_fired=bool(row["strategy_a_fired"]),
         strategy_b_fired=bool(row["strategy_b_fired"]),
+        strategy_c_fired=bool(row["strategy_c_fired"]),
+        strategy_d_fired=bool(row["strategy_d_fired"]),
         near_52wk_high=bool(row["near_52wk_high"]),
         market_regime=row["market_regime"] or "unknown",
         rs_value=row["rs_value"],

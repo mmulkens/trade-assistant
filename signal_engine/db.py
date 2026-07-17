@@ -53,6 +53,8 @@ _COLUMNS: list[tuple[str, str, str]] = [
     ("stop_method",         "TEXT",               "'swing_low' | 'atr_floor' | 'hard_cap' — which component set the final stop"),
     ("strategy_a_fired",    "INTEGER",            "1 if EMA Pullback strategy triggered"),
     ("strategy_b_fired",    "INTEGER",            "1 if Breakout strategy triggered"),
+    ("strategy_c_fired",    "INTEGER",            "1 if VCP Pre-Breakout strategy triggered"),
+    ("strategy_d_fired",    "INTEGER",            "1 if VCP Breakout strategy triggered"),
     ("near_52wk_high",      "INTEGER",            "1 if price within near_52wk_high_pct% of 52-wk high"),
     ("market_regime",       "TEXT",               "'bull' | 'bear' | 'unknown' at scan time"),
     ("rs_value",            "REAL",               "stock / benchmark ratio at signal time"),
@@ -80,9 +82,10 @@ INSERT INTO signals (
     entry_price, stop_price, target_price, signal_type,
     liquidity_class, conviction, earnings_flag, stop_capped,
     swing_low_stop, atr_stop, stop_method,
-    strategy_a_fired, strategy_b_fired, near_52wk_high,
+    strategy_a_fired, strategy_b_fired, strategy_c_fired, strategy_d_fired,
+    near_52wk_high,
     market_regime, rs_value, run_type, signal_rank
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 """
 
 # ---------------------------------------------------------------------------
@@ -141,6 +144,8 @@ def save_signals(signals: list["Signal"], db_path: str) -> int:
             s.stop_method,
             int(s.strategy_a_fired),
             int(s.strategy_b_fired),
+            int(s.strategy_c_fired),
+            int(s.strategy_d_fired),
             int(s.near_52wk_high),
             s.market_regime,
             s.rs_value,

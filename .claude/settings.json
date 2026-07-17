@@ -5,7 +5,9 @@
       "PowerShell(python -c \"import data_fetcher.fetcher\")",
       "PowerShell(if \\($?\\) { \"IMPORT OK\" })",
       "PowerShell(python --version)",
-      "PowerShell(python -c \"import typing, data_fetcher.fetcher as f; typing.get_type_hints\\(f.DataFetcher._fetch_with_retry\\)\")"
+      "PowerShell(python -c \"import typing, data_fetcher.fetcher as f; typing.get_type_hints\\(f.DataFetcher._fetch_with_retry\\)\")",
+      "PowerShell(python \"C:\\\\Users\\\\matth\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-matth-trade-assistant\\\\bcaa7a99-3824-49dc-bf23-be8e823acd60\\\\scratchpad\\\\verify_fixes.py\")",
+      "PowerShell($env:PYTHONPATH = \"c:\\\\Users\\\\matth\\\\trade-assistant\"; python \"C:\\\\Users\\\\matth\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-matth-trade-assistant\\\\bcaa7a99-3824-49dc-bf23-be8e823acd60\\\\scratchpad\\\\verify_fixes.py\")"
     ]
   }
 }
