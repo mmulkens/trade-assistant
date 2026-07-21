@@ -69,6 +69,11 @@ class WalkForwardRunner:
         wf = config["walk_forward"]
         self._wf_db_path: str = wf["wf_db_path"]
         self._min_warmup_bars: int = int(wf.get("min_warmup_bars", 200))
+        # Vectorized signal fast path: precompute all signals once instead of
+        # re-scanning every ticker each day. Falls back to the scalar per-day scan
+        # when off, or when an active strategy is not yet vectorized. See
+        # SignalEngine.build_signal_index / scan_indexed.
+        self._fast_signals: bool = bool(wf.get("fast_signals", False))
         self._benchmark: str = config["signal_engine"]["benchmark"]
         self._cache_dir: str = config["data_fetcher"]["cache_dir"]
         self._atr_period: int = int(config["position_manager"]["atr_period"])
@@ -229,6 +234,21 @@ class WalkForwardRunner:
         # the trigger for per-position protection (see _build_regime_red).
         regime_red = self._build_regime_red(bench_full_df)
 
+        # Build the vectorized signal index once (fast path). as_of_dates is the
+        # exact set of scan dates the day loop will request: the seed day (D-1 of
+        # the first sim day) plus every sim day except the last (each day scans
+        # the previous day's close).
+        as_of_dates = [sim_dates[0] - pd.Timedelta(days=1)] + list(sim_dates[:-1])
+        use_fast = self._fast_signals and signal_engine.supports_fast_signals()
+        signal_index: dict | None = None
+        if use_fast:
+            logger.info({"event": "wf_building_signal_index", "scan_dates": len(as_of_dates)})
+            signal_index = signal_engine.build_signal_index(prepared_data, as_of_dates)
+            logger.info({"event": "wf_signal_index_ready", "signal_dates": len(signal_index)})
+        elif self._fast_signals:
+            logger.info({"event": "wf_fast_signals_unavailable",
+                         "reason": "an active strategy lacks evaluate_series; using scalar scan"})
+
         for date in sim_dates:
             date_str = date.strftime("%Y-%m-%d")
 
@@ -245,7 +265,11 @@ class WalkForwardRunner:
             # D-1's close. entry_price = D-1's close for all signals.
             # scan() returns signals already ranked (signal_rank=1 is best).
             # ---------------------------------------------------------------
-            ranked = signal_engine.scan(prepared_data, as_of_date=prev_date_str)
+            ranked = (
+                signal_engine.scan_indexed(signal_index, prepared_data, prev_date_str)
+                if use_fast
+                else signal_engine.scan(prepared_data, as_of_date=prev_date_str)
+            )
 
             # Advance walker to D — all subsequent bar reads expose today's OHLCV.
             walker.advance(date)

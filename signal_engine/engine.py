@@ -407,6 +407,154 @@ class SignalEngine:
             return self._scan_prepared(prepared, as_of_date=as_of_date, regime=regime, verbose=False)
 
     # -----------------------------------------------------------------------
+    # Vectorized fast path (walk-forward) — strategy-agnostic
+    # -----------------------------------------------------------------------
+
+    def supports_fast_signals(self) -> bool:
+        """True when every active strategy exposes evaluate_series().
+
+        The fast path requires all active strategies to be vectorized; while
+        strategies are ported one at a time, the runner falls back to the scalar
+        per-day scan() whenever this returns False.
+        """
+        return bool(self._strategies) and all(
+            hasattr(s, "evaluate_series") for _, s in self._strategies
+        )
+
+    def build_signal_index(
+        self,
+        prepared: dict[str, dict],
+        as_of_dates: list,
+    ) -> dict[str, list[tuple[str, dict[str, bool]]]]:
+        """Precompute the fired/not-fired decision for every ticker, once.
+
+        For each ticker, each active strategy's evaluate_series() runs a single
+        vectorized pass over full history; the engine-level Guard B (freefall)
+        filter and the warm-up mask (first `_min_bars-1` bars) are ANDed in, and
+        the result is aligned onto the exact scan calendar the runner will use
+        (`as_of_dates`) with forward-fill.  The ffill reproduces the scalar scan's
+        "evaluate on the last bar at or before the cutoff" behaviour, including
+        scan dates on which a ticker did not trade.
+
+        Returns an inverted index {as_of_date_str: [(ticker, {strategy: fired})]}
+        holding only the (date, ticker) pairs where at least one strategy fired.
+        Candidates are appended in prepared-dict iteration order — the same order
+        the scalar scan builds its signal list — so ranking tie-breaks are identical.
+        """
+        target = pd.DatetimeIndex(pd.to_datetime(list(as_of_dates)))
+        if target.tz is not None:
+            target = target.tz_localize(None)
+        target = pd.DatetimeIndex(target.normalize()).unique().sort_values()
+
+        mask_n = max(0, self._min_bars - 1)
+        index: dict[str, list[tuple[str, dict[str, bool]]]] = {}
+
+        for ticker, data in prepared.items():
+            df = data["df"]
+            ind = {c: df[c] for c in data["ind_cols"]}
+
+            # Guard B (freefall) — engine-level filter, applied outside strategies.
+            recent_high = df["high"].rolling(self._drawdown_period).max()
+            guard_b = ((recent_high - df["close"]) / recent_high) <= self._drawdown_guard_pct / 100
+
+            per_strat: dict[str, pd.Series] = {}
+            for name, strategy in self._strategies:
+                es = getattr(strategy, "evaluate_series", None)
+                if es is None:
+                    continue
+                cand = (es(df, ind) & guard_b).fillna(False).astype(bool)
+                if mask_n:
+                    cand.iloc[:mask_n] = False    # insufficient history → never fires
+                per_strat[name] = cand
+            if not per_strat:
+                continue
+
+            cand_df = pd.DataFrame(per_strat)
+            idx = cand_df.index
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_localize(None)
+            cand_df.index = pd.DatetimeIndex(idx).normalize()
+
+            aligned = cand_df.reindex(target, method="ffill").fillna(False).astype(bool)
+            any_fired = aligned.any(axis=1).to_numpy()
+            for ts in aligned.index[any_fired]:
+                flags = {n: bool(aligned.at[ts, n]) for n in per_strat}
+                index.setdefault(ts.strftime("%Y-%m-%d"), []).append((ticker, flags))
+
+        return index
+
+    def scan_indexed(
+        self,
+        signal_index: dict,
+        prepared: dict[str, dict],
+        as_of_date,
+    ) -> list[Signal]:
+        """Fast-path replacement for scan() in walk-forward mode.
+
+        The benchmark regime / MACD-red front-matter and the ranking are identical
+        to scan(); only the per-ticker evaluate() loop is replaced by an index
+        lookup + _assemble_signal on the (few) firing tickers.
+        """
+        cutoff = pd.Timestamp(as_of_date)
+        benchmark_df = self._cache.load(self._benchmark, self._cache_dir)
+        benchmark_slice = (
+            benchmark_df[benchmark_df.index <= cutoff] if benchmark_df is not None else None
+        )
+
+        if benchmark_slice is None or len(benchmark_slice) == 0:
+            regime = "unknown"
+        else:
+            regime = self._market_regime(benchmark_slice)
+
+        if self._benchmark_macd_red(benchmark_slice):
+            self._logger.info({
+                "event": "scan_complete", "tickers_scanned": 0, "signals_fired": 0,
+                "regime": regime, "note": "benchmark_macd_red",
+            })
+            return []
+
+        if not any(regime in getattr(s, "accepted_regimes", {regime}) for _, s in self._strategies):
+            self._logger.info({
+                "event": "scan_complete", "tickers_scanned": 0, "signals_fired": 0,
+                "regime": regime, "note": "no_strategy_accepts_regime",
+            })
+            return []
+
+        strat_by_name = {n: s for n, s in self._strategies}
+        candidates = signal_index.get(cutoff.strftime("%Y-%m-%d"), [])
+
+        signals: list[Signal] = []
+        for ticker, flags in candidates:
+            # Per-strategy regime acceptance — matches _scan_one's handling.
+            eff = {
+                n: fired and (regime in getattr(strat_by_name[n], "accepted_regimes", {regime}))
+                for n, fired in flags.items()
+            }
+            if not any(eff.values()):
+                continue
+            data = prepared.get(ticker)
+            if data is None:
+                continue
+            dfx = data["df"]
+            dfx = dfx[dfx.index <= cutoff]
+            if len(dfx) < self._min_bars:
+                continue
+            ind_dict = {c: dfx[c] for c in data["ind_cols"]}
+            signals.append(self._assemble_signal(ticker, dfx, ind_dict, regime, eff))
+
+        ranked = rk.rank_signals(signals)
+        for i, sig in enumerate(ranked):
+            sig.signal_rank = i + 1
+
+        self._logger.info({
+            "event": "scan_complete",
+            "tickers_scanned": len(prepared),
+            "signals_fired": len(ranked),
+            "regime": regime,
+        })
+        return ranked
+
+    # -----------------------------------------------------------------------
     # Private helpers
     # -----------------------------------------------------------------------
 
@@ -581,6 +729,35 @@ class SignalEngine:
                     "strategy_d_reason": d_reason,
                 })
             return None
+
+        return self._assemble_signal(
+            ticker, df, indicators, regime,
+            {"strategy_a": a_fired, "strategy_b": b_fired,
+             "strategy_c": c_fired, "strategy_d": d_fired},
+        )
+
+    def _assemble_signal(
+        self,
+        ticker: str,
+        df: pd.DataFrame,
+        indicators: dict[str, pd.Series],
+        regime: str,
+        fired_flags: dict[str, bool],
+    ) -> Signal:
+        """Build the Signal from a firing ticker's pre-sliced data.
+
+        Shared by both scan paths: the scalar per-day scan (_scan_one) and the
+        vectorized fast path (scan_indexed).  Both determine *which* strategies
+        fired their own way — scalar via evaluate(), fast via the precomputed
+        signal index — then hand the fired flags here for the identical stop /
+        target / conviction / diagnostics / logging work.  Keeping this in one
+        place is what makes the two paths produce byte-identical signals.
+        """
+        close   = float(df["close"].iloc[-1])
+        a_fired = fired_flags.get("strategy_a", False)
+        b_fired = fired_flags.get("strategy_b", False)
+        c_fired = fired_flags.get("strategy_c", False)
+        d_fired = fired_flags.get("strategy_d", False)
 
         # Signal type: use the most specific strategy that fired.
         # D is a superset of B (same trigger, stricter gates), so when D fires

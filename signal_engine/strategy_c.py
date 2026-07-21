@@ -3,9 +3,13 @@
 #
 # Entry below the breakout pivot in a stock that has formed a tight,
 # well-accumulated base and is approaching its 50-day highest high.
-# All four VCP setup-quality gates must pass before the signal fires.
+# All VCP setup-quality gates must pass before the signal fires.
 #
 # All conditions are AND-logic: every check must pass for the strategy to fire.
+#
+# The gate logic has a single definition — gates() — consumed two ways:
+#   evaluate()        scalar, reads the last bar, reports the first failing gate
+#   evaluate_series() vectorized, ANDs the gates across all bars (fast WF path)
 # ---------------------------------------------------------------------------
 
 import pandas as pd
@@ -107,8 +111,13 @@ class StrategyC:
     ) -> tuple[bool, str]:
         """Evaluate the VCP Pre-Breakout setup on the most recent bar.
 
-        Returns (True, '') if all conditions pass.
-        Returns (False, reason_code) at the first failing condition.
+        Thin scalar wrapper over gates() — the single definition of the gate
+        logic.  Walks the gates in order and returns the first that fails on the
+        latest bar, so the pass/fail decision is identical to evaluate_series()
+        by construction (they consume the same gates()).  Reason codes are the
+        gate base names; the finer numeric suffixes and _nan/_missing variants of
+        the earlier hand-written form are not reconstructed here — the gate VALUES
+        are still logged in full on every fired signal by the engine.
 
         df and indicators are both pre-sliced to the scan date by the engine.
         Do not compute indicators here — use what was passed in.
@@ -116,196 +125,121 @@ class StrategyC:
         if len(df) < self.min_bars_required:
             return False, "strategy_c:insufficient_data"
 
-        e21  = float(indicators["ema_21"].iloc[-1])
-        e50  = float(indicators["ema_50"].iloc[-1])
-        e100 = float(indicators["ema_100"].iloc[-1])
-        e200 = float(indicators["ema_200"].iloc[-1])
-        if not (e21 > e50 > e100 > e200):
-            return False, "strategy_c:ema_chain_not_aligned"
-
-        # ---------------------------------------------------------------
-        # Condition — Prior advance (VCP Gate 5)
-        #
-        # The EMA chain confirms an uptrend but does not distinguish a genuine
-        # sharp advance ("ran 60% in 10 weeks, now pausing") from a slow grind
-        # ("drifted up 8% over 10 months"); both pass the chain and the RS
-        # proximity check.  VCP theory requires the base to follow a real,
-        # relatively recent advance.  We require the e21-vs-e100 spread above a
-        # threshold — e100 (not e200) is deliberately recency-sensitive, so an
-        # advance that finished the better part of a year ago and has since gone
-        # stale no longer qualifies.  The e200 variant is logged (engine
-        # diagnostics) but does not gate in this pass.
-        # ---------------------------------------------------------------
-        if e100 <= 0:
-            return False, "strategy_c:prior_advance_nan"
-        ema_spread = (e21 - e100) / e100
-        if ema_spread < self._prior_advance_min:
-            return False, f"strategy_c:prior_advance_insufficient_{round(ema_spread, 4)}"
-
-        # ---------------------------------------------------------------
-        # Condition 1 — MACD line above zero and rising
-        #
-        # Confirms the broad trend is positive and accelerating behind the
-        # base formation.  Same check as Strategy B — a tight base with a
-        # falling MACD is a distribution pattern, not an accumulation base.
-        # ---------------------------------------------------------------
-        macd_line = indicators["macd_line"]
-        if len(macd_line) < 2:
-            return False, "strategy_c:insufficient_macd_bars"
-
-        ml_today     = float(macd_line.iloc[-1])
-        ml_yesterday = float(macd_line.iloc[-2])
-
-        if ml_today <= 0:
-            return False, "strategy_c:macd_line_below_zero"
-        if ml_today <= ml_yesterday:
-            return False, "strategy_c:macd_line_not_rising"
-
-        # ---------------------------------------------------------------
-        # Condition 2 — Structure compression, with persistence (VCP Gate 1)
-        #
-        # 5-day price range / 20-day price range must be below the threshold.
-        # Measures whether the terminal squeeze is geometrically contained
-        # within the full consolidation amplitude.  A ratio of 0.35 means the
-        # last five trading days traded within 35% of the prior month's range.
-        #
-        # Persistence: the ratio must be at or below the threshold on EVERY one
-        # of the last N consecutive bars (strict AND — not an average).  A ticker
-        # that crossed the threshold for the first time yesterday is no longer
-        # treated identically to one that has been genuinely compressing for
-        # weeks; this is the primary defence against boundary-sitting fragility.
-        # ---------------------------------------------------------------
-        sc_series = indicators.get("structure_compression")
-        if sc_series is None or len(sc_series) < self._persistence_days:
-            return False, "strategy_c:structure_data_missing"
-
-        sc_window = sc_series.iloc[-self._persistence_days:]
-        if sc_window.isna().any():
-            return False, "strategy_c:structure_nan"
-        if (sc_window > self._compression_max).any():
-            worst = round(float(sc_window.max()), 3)
-            return False, f"strategy_c:structure_too_wide_{worst}"
-
-        # ---------------------------------------------------------------
-        # Condition 3 — Telescoping contraction (VCP Gate 5)
-        #
-        # A proper VCP contracts progressively — each contraction tighter than
-        # the last — not merely a single tight terminal ratio.  Using a second,
-        # longer-horizon range pair (10/40 alongside the existing 5/20), require
-        # the adjacent-scale ratios to shrink monotonically as the window narrows.
-        # This answers a different question from Condition 2 (did it tighten in
-        # the right *shape*, vs. is it tight *enough*), so both gates are kept.
-        # Evaluated on the current bar — for Strategy C the latest bar is part of
-        # the base, not a breakout.
-        # ---------------------------------------------------------------
-        t1 = indicators.get("telescope_ratio_5_10")
-        t2 = indicators.get("telescope_ratio_10_20")
-        t3 = indicators.get("telescope_ratio_20_40")
-        if t1 is None or t2 is None or t3 is None or min(len(t1), len(t2), len(t3)) < 1:
-            return False, "strategy_c:telescope_data_missing"
-
-        r_5_10  = float(t1.iloc[-1])
-        r_10_20 = float(t2.iloc[-1])
-        r_20_40 = float(t3.iloc[-1])
-        if pd.isna(r_5_10) or pd.isna(r_10_20) or pd.isna(r_20_40):
-            return False, "strategy_c:telescope_nan"
-        if not (r_5_10 <= r_10_20 <= r_20_40):
-            return False, "strategy_c:telescope_not_contracting"
-
-        # ---------------------------------------------------------------
-        # Condition 4 — Accumulation character, with persistence (VCP Gate 2)
-        #
-        # Volume-weighted fraction on down-close days over the last 20 bars
-        # must be below the threshold (default 0.40).  Uses close vs prior
-        # close — not close vs open — to correctly classify distribution days
-        # that open flat and drift lower without a down-open.
-        #
-        # Same N-bar persistence as Condition 2 (shared structure_persistence_days).
-        # The 20-bar rolling window is already smoother day-to-day than the 5-bar
-        # structure ratio, so persistence has a smaller marginal effect here.
-        # ---------------------------------------------------------------
-        dvs_series = indicators.get("down_vol_share")
-        if dvs_series is None or len(dvs_series) < self._persistence_days:
-            return False, "strategy_c:vol_share_data_missing"
-
-        dvs_window = dvs_series.iloc[-self._persistence_days:]
-        if dvs_window.isna().any():
-            return False, "strategy_c:vol_share_nan"
-        if (dvs_window > self._down_vol_max).any():
-            worst = round(float(dvs_window.max()), 3)
-            return False, f"strategy_c:distribution_detected_{worst}"
-
-        # ---------------------------------------------------------------
-        # Condition 5 — Volume dry-up near pivot (VCP Gate 3)
-        #
-        # 5-bar avg volume / 50-bar avg volume must be below the threshold
-        # (default 0.70).  Supply has been absorbed; sellers are quiet.
-        # The 50-bar baseline is insensitive to recent volume events.
-        # ---------------------------------------------------------------
-        pdr_series = indicators.get("pivot_dryup_ratio")
-        if pdr_series is None or len(pdr_series) < 1:
-            return False, "strategy_c:dryup_data_missing"
-
-        pdr_val = float(pdr_series.iloc[-1])
-        if pd.isna(pdr_val):
-            return False, "strategy_c:dryup_nan"
-        if pdr_val > self._dryup_max:
-            return False, f"strategy_c:no_volume_dryup_{round(pdr_val, 3)}"
-
-        # ---------------------------------------------------------------
-        # Condition 6 — RS line leadership (VCP Gate 4)
-        #
-        # Two-part check:
-        #   Proximity: RS line must be within rs_52wk_high_pct% of its own
-        #              52-week high — stock has been outperforming the market.
-        #   Slope:     RS line must not be actively declining during the base.
-        #              The slope is the least-squares coefficient over the full
-        #              rs_slope_bars window (not a two-point today-vs-N-ago diff,
-        #              which flipped on a single noisy print at either endpoint);
-        #              it must be >= 0.  A declining RS during consolidation
-        #              signals distribution and differentiates this gate from
-        #              Strategy B's proximity-only RS filter.
-        # ---------------------------------------------------------------
-        rs_series = indicators.get("rs_line")
-        if rs_series is None or len(rs_series) < self._rs_slope_bars + 1:
-            return False, "strategy_c:rs_line_missing"
-
-        rs_today = float(rs_series.iloc[-1])
-        if pd.isna(rs_today):
-            return False, "strategy_c:rs_line_nan"
-
-        bars_for_52wk = min(252, len(rs_series))
-        rs_52wk_high  = float(rs_series.iloc[-bars_for_52wk:].max())
-        threshold     = rs_52wk_high * (1 - self._rs_high_pct / 100)
-        if rs_today < threshold:
-            pct_below = round((rs_52wk_high - rs_today) / rs_52wk_high * 100, 1)
-            return False, f"strategy_c:rs_line_weak_{pct_below}pct_below_peak"
-
-        # Slope via linear regression over the rs_slope_bars window; < 0 = declining
-        rs_slope = ind.linreg_slope(rs_series.iloc[-self._rs_slope_bars:].to_numpy())
-        if pd.isna(rs_slope) or rs_slope < 0:
-            return False, "strategy_c:rs_slope_negative"
-
-        # ---------------------------------------------------------------
-        # Condition 7 — Proximity to pivot
-        #
-        # Price must be below the 50-day highest high (that's the pivot for
-        # Strategy D / Strategy B) but within vcp_proximity_pct% of it.
-        # Prevents entering in the middle of a long consolidation far from
-        # the breakout level, where it might take weeks before the setup
-        # resolves — or resolves to the downside.
-        # ---------------------------------------------------------------
-        high_50d   = indicators["high_50d"]
-        pivot      = float(high_50d.iloc[-2])   # 50d high as of yesterday
-        close      = float(df["close"].iloc[-1])
-
-        if close >= pivot:
-            # Price is already at or above the pivot — Strategy D territory
-            return False, "strategy_c:price_at_or_above_pivot"
-
-        lower_bound = pivot * (1 - self._proximity_pct / 100)
-        if close < lower_bound:
-            pct_away = round((pivot - close) / pivot * 100, 1)
-            return False, f"strategy_c:price_too_far_from_pivot_{pct_away}pct"
-
+        for reason, series in self.gates(df, indicators):
+            value = series.iloc[-1]
+            if pd.isna(value) or not bool(value):
+                return False, f"strategy_c:{reason}"
         return True, ""
+
+    # -----------------------------------------------------------------------
+    # Vectorized form — the single definition of the gate logic
+    #
+    # gates() expresses every condition as a whole-series boolean (True = the
+    # gate passes on that bar), in evaluation order.  Two consumers read it:
+    #   - evaluate() (above) reads the last bar and reports the first failing gate
+    #   - evaluate_series() ANDs them across all bars → the fast walk-forward path
+    # Because a gate is a pure function of past/current indicator values, its value
+    # at bar D equals the scalar evaluate() run on data sliced to D — so the two
+    # paths produce identical signals (verified against a pinned oracle run).
+    # -----------------------------------------------------------------------
+    def gates(
+        self,
+        df: pd.DataFrame,
+        indicators: dict[str, pd.Series],
+    ) -> list[tuple[str, pd.Series]]:
+        """Return the ordered (reason_code, pass_series) list for every condition.
+
+        Data-availability and NaN cases collapse to a failing (False) bar rather
+        than a distinct reason code — the pass/fail decision is identical to the
+        earlier hand-written evaluate().  Engine-level Guard B (freefall) is NOT
+        included — it is ANDed in by the signal-index builder, matching how the
+        scalar engine applies it outside the strategy.
+        """
+        close = df["close"]
+        e21  = indicators["ema_21"]
+        e50  = indicators["ema_50"]
+        e100 = indicators["ema_100"]
+        e200 = indicators["ema_200"]
+
+        # 1 — EMA chain alignment
+        ema_chain = (e21 > e50) & (e50 > e100) & (e100 > e200)
+
+        # 2 — Prior advance (e100>0 folded into NaN so the ratio never divides by 0).
+        # e100 is deliberately recency-sensitive vs. e200: an advance that finished
+        # the better part of a year ago and has since gone stale no longer qualifies.
+        ema_spread = (e21 - e100) / e100.where(e100 > 0)
+        prior_advance = ema_spread >= self._prior_advance_min
+
+        # 3, 4 — MACD line above zero and rising (a falling MACD under a tight base
+        # is a distribution pattern, not accumulation)
+        macd = indicators["macd_line"]
+        macd_positive = macd > 0
+        macd_rising   = macd > macd.shift(1)
+
+        # 5 — Structure compression with N-bar persistence: the 5d/20d range ratio
+        # must be ≤ max on EVERY one of the last N bars (strict AND, not an average)
+        n = self._persistence_days
+        sc = indicators["structure_compression"]
+        structure = (sc <= self._compression_max).rolling(n).sum() == n
+
+        # 6 — Telescoping: adjacent-scale range ratios monotonically ordered, so the
+        # base contracted *progressively* (a different question from "tight enough")
+        t1 = indicators["telescope_ratio_5_10"]
+        t2 = indicators["telescope_ratio_10_20"]
+        t3 = indicators["telescope_ratio_20_40"]
+        telescope = (t1 <= t2) & (t2 <= t3)
+
+        # 7 — Accumulation character with the same N-bar persistence
+        dvs = indicators["down_vol_share"]
+        accumulation = (dvs <= self._down_vol_max).rolling(n).sum() == n
+
+        # 8 — Volume dry-up near the pivot (supply exhausted, sellers quiet)
+        pdr = indicators["pivot_dryup_ratio"]
+        dryup = pdr <= self._dryup_max
+
+        # 9 — RS proximity to its own 52-week high (trailing 252-bar max)
+        rs = indicators["rs_line"]
+        rs_peak = rs.rolling(252, min_periods=1).max()
+        rs_proximity = rs >= rs_peak * (1 - self._rs_high_pct / 100)
+
+        # 10 — RS slope ≥ 0 via rolling least-squares regression (robust to a single
+        # noisy endpoint, unlike the old two-point today-vs-N-ago difference)
+        rs_slope = ind.rolling_linreg_slope(rs, self._rs_slope_bars) >= 0
+
+        # 11, 12 — Proximity below the pivot (pivot = 50d high as of yesterday):
+        # inside the base but close enough to the breakout that the setup is mature
+        pivot = indicators["high_50d"].shift(1)
+        below_pivot = close < pivot
+        near_pivot  = close >= pivot * (1 - self._proximity_pct / 100)
+
+        return [
+            ("ema_chain_not_aligned",      ema_chain),
+            ("prior_advance_insufficient", prior_advance),
+            ("macd_line_below_zero",       macd_positive),
+            ("macd_line_not_rising",       macd_rising),
+            ("structure_too_wide",         structure),
+            ("telescope_not_contracting",  telescope),
+            ("distribution_detected",      accumulation),
+            ("no_volume_dryup",            dryup),
+            ("rs_line_weak",               rs_proximity),
+            ("rs_slope_negative",          rs_slope),
+            ("price_at_or_above_pivot",    below_pivot),
+            ("price_too_far_from_pivot",   near_pivot),
+        ]
+
+    def evaluate_series(
+        self,
+        df: pd.DataFrame,
+        indicators: dict[str, pd.Series],
+    ) -> pd.Series:
+        """Boolean Series over all bars: True where the setup fires (all gates pass).
+
+        NaN in any gate (insufficient history, missing data) collapses to False.
+        The engine's signal-index builder additionally ANDs Guard B and masks the
+        warm-up region before the first valid bar.
+        """
+        result: pd.Series | None = None
+        for _, series in self.gates(df, indicators):
+            passed = series.fillna(False).astype(bool)
+            result = passed if result is None else (result & passed)
+        return result

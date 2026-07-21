@@ -180,6 +180,40 @@ def linreg_slope(values) -> float:
     return float(np.polyfit(x, y[mask], 1)[0])
 
 
+def rolling_linreg_slope(series: pd.Series, window: int) -> pd.Series:
+    """Vectorized trailing least-squares slope — one value per bar over `window`.
+
+    The whole-series equivalent of calling `linreg_slope(series.iloc[i-window+1 : i+1])`
+    at every bar i, computed in closed form so it costs a handful of rolling sums
+    instead of a Python callback per window (which would erase the speed-up the
+    vectorized signal path exists to gain).
+
+    Closed-form OLS with the within-window abscissa x = 0, 1, …, window-1 (constant
+    across windows, so Σx and Σx² are constants):
+
+        slope = (n·Σ(x·y) − Σx·Σy) / (n·Σx² − (Σx)²)
+
+    Σ(x·y) is recovered from two plain rolling sums of the series and of
+    (absolute_index · series), shifted by each window's absolute start index.
+
+    Matches `linreg_slope` to float tolerance when the window has no interior NaN
+    (true for the RS line after warm-up).  A window containing a NaN yields NaN,
+    which upstream gates treat as a failed check — the same outcome as an
+    unusable slope.  The first `window-1` bars are NaN (insufficient history).
+    """
+    n = window
+    y = series.astype(float)
+    t = pd.Series(np.arange(len(y), dtype=float), index=y.index)  # absolute bar positions
+    sum_y = y.rolling(n).sum()
+    sum_ty = (t * y).rolling(n).sum()
+    start = t - (n - 1)                       # absolute start index of each trailing window
+    sum_xy = sum_ty - start * sum_y           # Σ(x_within · y), x_within = 0..n-1
+    sum_x = n * (n - 1) / 2.0
+    sum_xx = (n - 1) * n * (2 * n - 1) / 6.0
+    denom = n * sum_xx - sum_x * sum_x
+    return (n * sum_xy - sum_x * sum_y) / denom
+
+
 # ---------------------------------------------------------------------------
 # IndicatorLibrary — named registry for pre-computation in SignalEngine
 #

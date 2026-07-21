@@ -317,6 +317,9 @@ walk_forward:
   min_warmup_bars: 200              # Simulation skips days until benchmark has this many bars
                                     # (EMA200 requires ~200 bars to be meaningful)
   min_ticker_days: 700              # Tickers with fewer calendar days of cache are skipped
+  fast_signals: true                # Vectorized signal precompute (build_signal_index) instead of
+                                    # the per-day scalar scan. Requires every active strategy to
+                                    # expose evaluate_series(); falls back to the scalar scan if not.
   sim_start: '2022-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
                                     # Leave blank or remove to derive from warmup bars.
 
