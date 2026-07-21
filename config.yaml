@@ -188,13 +188,30 @@ signal_engine:
   down_vol_bars: 20               # Rolling window (bars) for accumulation character check
   down_vol_share_max: 0.33       # <= 40% of volume on down-close days
 
+  # Persistence — Gates 1 & 2 must hold on every one of the last N consecutive
+  # bars (strict AND), not just the latest bar.  Guards against boundary-sitting
+  # tickers that crossed a threshold only yesterday.  Shared by both gates.
+  structure_persistence_days: 3   # N consecutive bars each gate must pass
+
   # Gate 3 — Volume dry-up: recent avg volume / long-term avg volume
   pivot_dryup_bars: 4             # Recent window (bars) for supply-exhaustion check
   pivot_dryup_baseline_bars: 20   # Long-term baseline window (bars)
   pivot_dryup_max: 0.70           # Recent avg must be <= 70% of baseline
 
   # Gate 4 — RS line leadership slope (proximity uses rs_52wk_high_pct above)
-  rs_slope_bars: 10               # RS slope must be >= 0 over this many bars
+  rs_slope_bars: 10               # RS slope (least-squares over this window) must be >= 0
+
+  # Gate 5a — Prior advance: e21-vs-e100 EMA spread must exceed this, so the base
+  # follows a real, relatively recent advance rather than a slow multi-month grind.
+  # Tentative starting value — calibrate empirically (the e200 variant is log-only).
+  prior_advance_min_spread: 0.15  # (e21 - e100) / e100 must be >= this
+
+  # Gate 5b — Telescoping: require progressively tighter contractions via a second
+  # (longer-horizon) range pair.  The 5/20 pair reuses structure_short/long_bars;
+  # these two add the 10/40 pair.  Gate passes when the adjacent-scale ratios are
+  # monotonically ordered: ratio_5_10 <= ratio_10_20 <= ratio_20_40.
+  telescope_short_bars: 10        # Second range pair — short window (bars)
+  telescope_long_bars: 40         # Second range pair — long window (bars)
 
   # Strategy C only: proximity to pivot
   vcp_proximity_pct: 5            # Price must be within 5% below the 50-day pivot

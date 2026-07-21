@@ -110,6 +110,16 @@ class Signal:
     pivot_dryup_val: Optional[float]             = None
     rs_proximity_pct_val: Optional[float]        = None
     rs_slope_val: Optional[float]                = None
+    # Prior-advance diagnostics: EMA spread over two baselines.  Only the e100
+    # variant gates (Strategies C/D); e200 is logged alongside for empirical
+    # comparison before deciding whether the longer window should gate too.
+    ema_spread_100: Optional[float]              = None
+    ema_spread_200: Optional[float]              = None
+    # Telescoping ratios (adjacent-scale range ratios) — logged on every signal
+    # for calibration; the ordering constraint gates Strategies C/D.
+    telescope_ratio_5_10: Optional[float]        = None
+    telescope_ratio_10_20: Optional[float]       = None
+    telescope_ratio_20_40: Optional[float]       = None
 
     run_type: str = 'eod'       # 'eod' | 'intraday' — execution context for the signal
     signal_rank: int = 0        # 1 = highest priority; assigned by scan() after ranking
@@ -186,6 +196,10 @@ class SignalEngine:
         self._down_vol_bars: int = se.get("down_vol_bars", 20)
         self._pivot_dryup_bars: int = se.get("pivot_dryup_bars", 5)
         self._pivot_dryup_baseline_bars: int = se.get("pivot_dryup_baseline_bars", 50)
+        # Telescoping gate windows — the second (longer-horizon) range pair.  The
+        # 5/20 pair reuses structure_short/long_bars; only these two are new.
+        self._telescope_short_bars: int = se.get("telescope_short_bars", 10)
+        self._telescope_long_bars: int = se.get("telescope_long_bars", 40)
 
         # --- Strategy registry ---
         # Active strategies are declared in config; unknown names are warned and skipped.
@@ -293,6 +307,15 @@ class SignalEngine:
                 elif name == "pivot_dryup_ratio":
                     kwargs["dryup_bars"] = self._pivot_dryup_bars
                     kwargs["baseline_bars"] = self._pivot_dryup_baseline_bars
+                elif name == "telescope_ratio_5_10":
+                    kwargs["short_bars"] = self._structure_short_bars
+                    kwargs["mid_bars"] = self._telescope_short_bars
+                elif name == "telescope_ratio_10_20":
+                    kwargs["mid_bars"] = self._telescope_short_bars
+                    kwargs["long_bars"] = self._structure_long_bars
+                elif name == "telescope_ratio_20_40":
+                    kwargs["long_bars"] = self._structure_long_bars
+                    kwargs["xlong_bars"] = self._telescope_long_bars
                 try:
                     df[name] = ind.compute(name, df, **kwargs)
                     ind_cols.append(name)
@@ -637,6 +660,25 @@ class SignalEngine:
         dvs_val  = self._last_valid(indicators.get("down_vol_share"), 4)
         pdr_val  = self._last_valid(indicators.get("pivot_dryup_ratio"), 4)
 
+        # Telescoping ratios — logged on every signal (gate applies only in C/D).
+        tele_5_10  = self._last_valid(indicators.get("telescope_ratio_5_10"), 4)
+        tele_10_20 = self._last_valid(indicators.get("telescope_ratio_10_20"), 4)
+        tele_20_40 = self._last_valid(indicators.get("telescope_ratio_20_40"), 4)
+
+        # Prior-advance diagnostics: EMA spread relative to the 100- and 200-EMA
+        # baselines.  Logged on every signal; only the e100 variant gates in C/D.
+        e21_v  = self._last_valid(indicators.get("ema_21"), 6)
+        e100_v = self._last_valid(indicators.get("ema_100"), 6)
+        e200_v = self._last_valid(indicators.get("ema_200"), 6)
+        ema_spread_100 = (
+            round((e21_v - e100_v) / e100_v, 6)
+            if e21_v is not None and e100_v is not None and e100_v > 0 else None
+        )
+        ema_spread_200 = (
+            round((e21_v - e200_v) / e200_v, 6)
+            if e21_v is not None and e200_v is not None and e200_v > 0 else None
+        )
+
         rs_prox: Optional[float] = None
         rs_slope: Optional[float] = None
         if rs_series is not None and len(rs_series) >= self._rs_slope_bars + 1:
@@ -646,9 +688,11 @@ class SignalEngine:
                 rs_peak   = float(rs_series.iloc[-bars_52wk:].max())
                 if rs_peak > 0:
                     rs_prox = round((rs_peak - rs_now) / rs_peak * 100, 2)
-                rs_ago = float(rs_series.iloc[-(self._rs_slope_bars + 1)])
-                if not pd.isna(rs_ago):
-                    rs_slope = round((rs_now - rs_ago) / self._rs_slope_bars, 8)
+                # Slope via linear regression over the rs_slope_bars window,
+                # matching the gate logic in Strategies C/D (was a two-point diff).
+                slope = ind.linreg_slope(rs_series.iloc[-self._rs_slope_bars:].to_numpy())
+                if not pd.isna(slope):
+                    rs_slope = round(slope, 8)
 
         signal = Signal(
             instrument_id=ticker,
@@ -678,6 +722,11 @@ class SignalEngine:
             pivot_dryup_val=pdr_val,
             rs_proximity_pct_val=rs_prox,
             rs_slope_val=rs_slope,
+            ema_spread_100=ema_spread_100,
+            ema_spread_200=ema_spread_200,
+            telescope_ratio_5_10=tele_5_10,
+            telescope_ratio_10_20=tele_10_20,
+            telescope_ratio_20_40=tele_20_40,
             run_type='eod',
         )
 
@@ -709,6 +758,11 @@ class SignalEngine:
             "vcp_pivot_dryup": pdr_val,
             "vcp_rs_proximity_pct": rs_prox,
             "vcp_rs_slope": rs_slope,
+            "vcp_ema_spread_100": ema_spread_100,
+            "vcp_ema_spread_200": ema_spread_200,
+            "vcp_telescope_5_10": tele_5_10,
+            "vcp_telescope_10_20": tele_10_20,
+            "vcp_telescope_20_40": tele_20_40,
         })
         return signal
 

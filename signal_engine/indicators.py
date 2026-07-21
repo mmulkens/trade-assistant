@@ -9,6 +9,7 @@
 
 from typing import Callable
 
+import numpy as np
 import pandas as pd
 
 
@@ -148,6 +149,37 @@ def rs_line(close: pd.Series, benchmark_close: pd.Series) -> pd.Series:
     return close / aligned
 
 
+def price_range(df: pd.DataFrame, bars: int) -> pd.Series:
+    """Rolling high-low amplitude over `bars`: max(high) − min(low).
+
+    The building block for both the structure-compression gate (a ratio of two
+    such ranges at different window lengths) and the telescoping check (a chain
+    of adjacent-scale range ratios).  Returned as a full Series so callers can
+    read any bar; early positions are NaN until `bars` observations exist.
+    """
+    return df["high"].rolling(bars).max() - df["low"].rolling(bars).min()
+
+
+def linreg_slope(values) -> float:
+    """Least-squares slope of `values` regressed against 0, 1, …, n−1.
+
+    Used by the RS-leadership gate (Strategies C and D) in place of the old
+    two-point (today vs. N-bars-ago) comparison, which flipped on a single
+    noisy print at either endpoint.  Fitting the whole window makes the slope
+    robust to individual outliers.
+
+    NaNs are dropped before fitting (their original x-positions are preserved,
+    so gaps do not distort the spacing).  Returns NaN when fewer than two valid
+    points remain — the caller treats a NaN slope as a failed gate.
+    """
+    y = np.asarray(values, dtype=float)
+    mask = ~np.isnan(y)
+    if mask.sum() < 2:
+        return float("nan")
+    x = np.arange(len(y))[mask]
+    return float(np.polyfit(x, y[mask], 1)[0])
+
+
 # ---------------------------------------------------------------------------
 # IndicatorLibrary — named registry for pre-computation in SignalEngine
 #
@@ -246,6 +278,28 @@ REGISTRY: dict[str, Callable] = {
     "pivot_dryup_ratio": lambda df, dryup_bars=5, baseline_bars=50, **_: (
         df["volume"].rolling(dryup_bars).mean()
         / df["volume"].rolling(baseline_bars).mean().replace(0, float("nan"))
+    ),
+
+    # Gate 5 — Telescoping check (Strategies C and D).  A proper VCP contracts
+    # *progressively*: each contraction is tighter than the one before.  A single
+    # tight terminal ratio (structure_compression) does not prove that shape.
+    # We add a longer-horizon range pair and require the adjacent-scale ratios to
+    # shrink monotonically as the window narrows:
+    #     ratio_5_10 <= ratio_10_20 <= ratio_20_40
+    # Stacking raw nested ranges would be a tautology (range(5) <= range(10) …
+    # always holds); the signal is in the *ratios between adjacent scales*, which
+    # are not automatically ordered.  Window sizes come from config: the 5/20 pair
+    # reuses structure_short_bars / structure_long_bars, and the new 10/40 pair
+    # uses telescope_short_bars / telescope_long_bars.  Zero denominators are
+    # replaced with NaN so degenerate early bars propagate cleanly and fail the gate.
+    "telescope_ratio_5_10": lambda df, short_bars=5, mid_bars=10, **_: (
+        price_range(df, short_bars) / price_range(df, mid_bars).replace(0, float("nan"))
+    ),
+    "telescope_ratio_10_20": lambda df, mid_bars=10, long_bars=20, **_: (
+        price_range(df, mid_bars) / price_range(df, long_bars).replace(0, float("nan"))
+    ),
+    "telescope_ratio_20_40": lambda df, long_bars=20, xlong_bars=40, **_: (
+        price_range(df, long_bars) / price_range(df, xlong_bars).replace(0, float("nan"))
     ),
 }
 

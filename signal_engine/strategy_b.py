@@ -30,9 +30,11 @@ class StrategyB:
 
     # Indicators the engine must pre-compute and pass to evaluate().
     # rs_line is mandatory (benchmark_df required by prepare()).
-    # The three VCP indicators are not used by evaluate() but are declared here
-    # so that the engine pre-computes them on Strategy B-only runs, enabling
-    # diagnostic logging of gate values on known-outcome trades (SE-39).
+    # The VCP / telescoping indicators are not used by evaluate() but are declared
+    # here so that the engine pre-computes them on Strategy B-only runs, enabling
+    # diagnostic logging of gate values on known-outcome trades (SE-39).  The
+    # telescope ratios and EMA-spread (via ema_21/100/200) feed the same
+    # calibration payload for the Strategy C/D refinement gates.
     required_indicators: list[str] = [
         "ema_21", "ema_50", "ema_100", "ema_200",
         "macd_line",
@@ -43,6 +45,9 @@ class StrategyB:
         "structure_compression",
         "down_vol_share",
         "pivot_dryup_ratio",
+        "telescope_ratio_5_10",
+        "telescope_ratio_10_20",
+        "telescope_ratio_20_40",
     ]
 
     # Breakouts from stocks already in confirmed uptrends require a strong bull
