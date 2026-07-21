@@ -1,0 +1,55 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © mmulkens
+
+//@version=6
+//@version=5
+indicator("VCP Tightness Indicator", overlay=false)
+
+// ==========================
+// 🔧 INPUTS
+// ==========================
+lookback    = input.int(20, "Volume lookback")
+lenSmooth   = input.int(5, "Smoothing Length")
+lenShort    = input.int(5, "Short Range (VCP)")
+lenLong     = input.int(20, "Long Range (VCP)")
+threshold   = input.float(0.33, "Signal threshold")
+
+// ==========================
+// 📐 CORE CALCULATIONS
+// ==========================
+
+rangeShort = ta.highest(high, lenShort) - ta.lowest(low, lenShort)
+rangeLong  = ta.highest(high, lenLong) - ta.lowest(low, lenLong)
+
+structureCompression = rangeShort / rangeLong
+
+
+volUpSum = 0.0
+volDnSum = 0.0
+
+for i = 0 to lookback - 1
+    isUp   = close[i] > open[i]
+    isDown = close[i] < open[i]
+    volUpSum += isUp   ? volume[i] : 0.0
+    volDnSum += isDown ? volume[i] : 0.0
+
+volDownPressure = volDnSum / (volUpSum + volDnSum)
+
+
+// ==========================
+// 🎨 VISUALIZATION
+// ==========================
+
+plot(structureCompression, color=color.rgb(0, 75, 187, 85), style = plot.style_columns, title="Structure Compression")
+plot(volDownPressure, color=color.rgb(160, 0, 67, 80), style = plot.style_columns, title="Down Volume Compression")
+hline(threshold)
+
+signalData = structureCompression < threshold and volDownPressure < threshold ? math.max(structureCompression, volDownPressure) + 0.05 : na
+plotshape(
+    signalData,
+    style = shape.arrowdown,
+    location = location.absolute,
+    color = color.rgb(0, 38, 255),
+    size = size.small
+)
+
