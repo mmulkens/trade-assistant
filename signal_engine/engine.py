@@ -302,6 +302,8 @@ class SignalEngine:
                 elif name == "structure_compression":
                     kwargs["short_bars"] = self._structure_short_bars
                     kwargs["long_bars"] = self._structure_long_bars
+                elif name == "terminal_range_pct":
+                    kwargs["bars"] = self._structure_short_bars
                 elif name == "down_vol_share":
                     kwargs["down_vol_bars"] = self._down_vol_bars
                 elif name == "pivot_dryup_ratio":

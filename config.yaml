@@ -183,6 +183,13 @@ signal_engine:
   structure_short_bars: 5          # Terminal squeeze window (bars)
   structure_long_bars: 20         # Full consolidation baseline window (bars)
   structure_compression_max: 0.33  # Terminal window must be within 40% of full base range
+  terminal_range_max_pct: 7.0      # Gate 5c — ABSOLUTE terminal tightness: the 5-bar high-low
+                                    # range must be <= this % of price. Complements the ratio above
+                                    # (which is scale-free); caps the true contraction size. Data:
+                                    # separates winners/losers where the ratio does not. Adopted at
+                                    # 7% from the 5y sweep (best all-round: PF 1.23->1.68, DD 9.9->4.6%,
+                                    # win 39->48%, Calmar 0.79->1.80; 46->21 trades). Out-of-sample
+                                    # (pre-2020) validation still pending.
 
   # Gate 2 — Accumulation character: down-close volume / total volume
   down_vol_bars: 20               # Rolling window (bars) for accumulation character check
@@ -320,7 +327,7 @@ walk_forward:
   fast_signals: true                # Vectorized signal precompute (build_signal_index) instead of
                                     # the per-day scalar scan. Requires every active strategy to
                                     # expose evaluate_series(); falls back to the scalar scan if not.
-  sim_start: '2022-01-01'          # Optional: override derived sim start date (YYYY-MM-DD).
+  sim_start: '2021-07-20'          # Optional: override derived sim start date (YYYY-MM-DD).
                                     # Leave blank or remove to derive from warmup bars.
 
 

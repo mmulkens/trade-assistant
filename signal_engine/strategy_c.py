@@ -57,6 +57,7 @@ class StrategyC:
         "atr_14",
         "high_50d",
         "structure_compression",
+        "terminal_range_pct",
         "down_vol_share",
         "pivot_dryup_ratio",
         "telescope_ratio_5_10",
@@ -79,6 +80,11 @@ class StrategyC:
         # Persistence: structure & accumulation gates must hold on every one of
         # the last N consecutive bars (strict AND), not just the latest bar.
         self._persistence_days: int   = se.get("structure_persistence_days", 3)
+        # Absolute terminal tightness: the terminal squeeze's high-low range must
+        # be at most this % of price.  Complements the RATIO gate below — a low
+        # ratio can still be a wide absolute range on a volatile name.  Empirically
+        # separates winners from losers where the ratio gate does not.
+        self._terminal_range_max: float = se.get("terminal_range_max_pct", 6.0)
         # Prior-advance gate: minimum e21-vs-e100 EMA spread — the base must
         # follow a real, relatively recent advance, not a slow multi-month grind.
         self._prior_advance_min: float = se.get("prior_advance_min_spread", 0.12)
@@ -182,6 +188,12 @@ class StrategyC:
         sc = indicators["structure_compression"]
         structure = (sc <= self._compression_max).rolling(n).sum() == n
 
+        # 5b — Absolute terminal tightness: the terminal squeeze's high-low range
+        # (as % of price) must be small in absolute terms. The ratio gate above is
+        # scale-free and admits volatile names in a merely-relative squeeze; this
+        # caps the actual contraction size, which is what predicts the outcome.
+        terminal = indicators["terminal_range_pct"] <= self._terminal_range_max / 100
+
         # 6 — Telescoping: adjacent-scale range ratios monotonically ordered, so the
         # base contracted *progressively* (a different question from "tight enough")
         t1 = indicators["telescope_ratio_5_10"]
@@ -218,6 +230,7 @@ class StrategyC:
             ("macd_line_below_zero",       macd_positive),
             ("macd_line_not_rising",       macd_rising),
             ("structure_too_wide",         structure),
+            ("terminal_range_too_wide",    terminal),
             ("telescope_not_contracting",  telescope),
             ("distribution_detected",      accumulation),
             ("no_volume_dryup",            dryup),

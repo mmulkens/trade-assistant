@@ -314,6 +314,19 @@ REGISTRY: dict[str, Callable] = {
         / df["volume"].rolling(baseline_bars).mean().replace(0, float("nan"))
     ),
 
+    # Absolute terminal tightness (Strategies C and D): the terminal squeeze's
+    # high-low range as a fraction of price.  Complements structure_compression,
+    # which is a RATIO (5d range / 20d range) and therefore scale-free — a low
+    # ratio is achievable by a volatile name whose 20d denominator is large, so
+    # the absolute terminal range can still be wide.  Empirically the ratio gate
+    # correlates ~0 with the actual stop distance (+0.67 with abs range, -0.14
+    # with structural stop %); most fired setups were 85% hard-capped.  This gate
+    # requires the terminal contraction to be absolutely tight, not merely
+    # relatively squeezed.  Window reuses structure_short_bars (5).
+    "terminal_range_pct": lambda df, bars=5, **_: (
+        (df["high"].rolling(bars).max() - df["low"].rolling(bars).min()) / df["close"]
+    ),
+
     # Gate 5 — Telescoping check (Strategies C and D).  A proper VCP contracts
     # *progressively*: each contraction is tighter than the one before.  A single
     # tight terminal ratio (structure_compression) does not prove that shape.
