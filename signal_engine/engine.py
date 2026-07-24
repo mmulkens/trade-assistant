@@ -33,6 +33,7 @@ import pandas as pd
 from data_fetcher import cache as cache_store
 from . import indicators as ind
 from . import ranking as rk
+from .indicator_cache import IndicatorCache, fingerprint as _fingerprint
 from .strategy_a import StrategyA
 from .strategy_b import StrategyB
 from .strategy_c import StrategyC
@@ -227,6 +228,14 @@ class SignalEngine:
         # breakout_period moves the pivot window in lock-step with the strategies.
         self._breakout_period: int = se.get("breakout_period", 50)
 
+        # Optional persistent indicator cache (WF tuning speed-up).  When
+        # indicator_cache_dir is set, prepare() reads/writes computed indicator
+        # series to per-ticker Parquet keyed by price + code fingerprints, so a
+        # tuning sweep on static data skips the recompute.  Empty → disabled
+        # (live mode gains nothing: price refreshes daily and invalidates it).
+        ic_dir: str = se.get("indicator_cache_dir", "")
+        self._ind_cache: Optional[IndicatorCache] = IndicatorCache(ic_dir) if ic_dir else None
+
         # Minimum bars required before any indicator or strategy produces a reliable result
         strat_min = max((s.min_bars_required for _, s in self._strategies), default=0)
         self._min_bars: int = max(
@@ -279,58 +288,88 @@ class SignalEngine:
             required.update(strategy.required_indicators)
         required.add("rs_line")
 
-        prepared: dict[str, dict] = {}
+        # Resolve each required indicator to (name, kwargs) once; warn on unknowns.
+        req: list[tuple[str, dict]] = []
+        for name in sorted(required):
+            if name not in ind.REGISTRY:
+                self._logger.warning({"event": "indicator_not_found", "indicator": name})
+                continue
+            req.append((name, self._indicator_kwargs(name, benchmark_df)))
+
+        # Load all eligible tickers' OHLCV (full history, no date bound), preserving
+        # input order so downstream ranking tie-breaks stay deterministic.  df is
+        # OHLCV-only here — the cache's price fingerprint depends on that.
+        ohlcv: dict[str, pd.DataFrame] = {}
         for ticker in tickers:
-            # Read from real cache (full history, no date bound)
             df = cache_store.load(ticker, self._cache_dir)
             if df is None or len(df) < self._min_bars:
                 continue
+            ohlcv[ticker] = df.copy()
 
-            # Copy so indicator columns don't contaminate the cache's own df object
-            df = df.copy()
-            ind_cols: list[str] = []
-            for name in required:
-                kwargs: dict = {}
-                if name == "rs_line":
-                    kwargs["benchmark_df"] = benchmark_df
-                elif name == "high_50d":
-                    kwargs["period"] = self._breakout_period
-                elif name in ("macd_line", "macd_signal", "macd_hist"):
-                    kwargs["fast"] = self._macd_fast
-                    kwargs["slow"] = self._macd_slow
-                    kwargs["signal_period"] = self._macd_signal
-                elif name == "structure_compression":
-                    kwargs["short_bars"] = self._structure_short_bars
-                    kwargs["long_bars"] = self._structure_long_bars
-                elif name == "terminal_range_pct":
-                    kwargs["bars"] = self._structure_short_bars
-                elif name == "down_vol_share":
-                    kwargs["down_vol_bars"] = self._down_vol_bars
-                elif name == "pivot_dryup_ratio":
-                    kwargs["dryup_bars"] = self._pivot_dryup_bars
-                    kwargs["baseline_bars"] = self._pivot_dryup_baseline_bars
-                elif name == "telescope_ratio_5_10":
-                    kwargs["short_bars"] = self._structure_short_bars
-                    kwargs["mid_bars"] = self._telescope_short_bars
-                elif name == "telescope_ratio_10_20":
-                    kwargs["mid_bars"] = self._telescope_short_bars
-                    kwargs["long_bars"] = self._structure_long_bars
-                elif name == "telescope_ratio_20_40":
-                    kwargs["long_bars"] = self._structure_long_bars
-                    kwargs["xlong_bars"] = self._telescope_long_bars
-                try:
+        if self._ind_cache is not None:
+            bench_fp = _fingerprint(benchmark_df, ["close"])
+            prepared = self._ind_cache.prepare_all(ohlcv, req, bench_fp)
+            self._logger.info({"event": "indicator_cache", **self._ind_cache.stats})
+        else:
+            prepared = {}
+            for ticker, df in ohlcv.items():
+                ind_cols: list[str] = []
+                for name, kwargs in req:
                     df[name] = ind.compute(name, df, **kwargs)
                     ind_cols.append(name)
-                except KeyError:
-                    self._logger.warning({
-                        "event": "indicator_not_found",
-                        "indicator": name,
-                        "ticker": ticker,
-                    })
-
-            prepared[ticker] = {"df": df, "ind_cols": ind_cols}
+                prepared[ticker] = {"df": df, "ind_cols": ind_cols}
 
         return prepared
+
+    def _indicator_kwargs(self, name: str, benchmark_df: pd.DataFrame) -> dict:
+        """Config-threaded parameters for a registry indicator (single source).
+
+        Keeps the param wiring in one place so both the direct and cached prepare
+        paths — and the cache's column key — agree exactly on each indicator's
+        parameters.
+        """
+        if name == "rs_line":
+            return {"benchmark_df": benchmark_df}
+        if name == "high_50d":
+            return {"period": self._breakout_period}
+        if name in ("macd_line", "macd_signal", "macd_hist"):
+            return {"fast": self._macd_fast, "slow": self._macd_slow,
+                    "signal_period": self._macd_signal}
+        if name == "structure_compression":
+            return {"short_bars": self._structure_short_bars, "long_bars": self._structure_long_bars}
+        if name == "terminal_range_pct":
+            return {"bars": self._structure_short_bars}
+        if name == "down_vol_share":
+            return {"down_vol_bars": self._down_vol_bars}
+        if name == "pivot_dryup_ratio":
+            return {"dryup_bars": self._pivot_dryup_bars, "baseline_bars": self._pivot_dryup_baseline_bars}
+        if name == "telescope_ratio_5_10":
+            return {"short_bars": self._structure_short_bars, "mid_bars": self._telescope_short_bars}
+        if name == "telescope_ratio_10_20":
+            return {"mid_bars": self._telescope_short_bars, "long_bars": self._structure_long_bars}
+        if name == "telescope_ratio_20_40":
+            return {"long_bars": self._structure_long_bars, "xlong_bars": self._telescope_long_bars}
+        return {}
+
+    def indicator_param_signature(self) -> tuple:
+        """Hashable signature of every required indicator's *parameters* (windows,
+        MACD periods …) — excluding gate thresholds and the benchmark object.
+
+        Two engines with the same signature produce identical prepared indicators,
+        so build_shared()'s prepared_data can be safely reused between them.  The
+        walk-forward sweep uses this to refuse reusing shared setup when a variant
+        changed an indicator window (which would need a fresh prepare)."""
+        required: set[str] = {"rs_line"}
+        for _, strategy in self._strategies:
+            required.update(strategy.required_indicators)
+        sig = []
+        for name in sorted(required):
+            if name not in ind.REGISTRY:
+                continue
+            kw = self._indicator_kwargs(name, None)
+            scalar = tuple(sorted((k, v) for k, v in kw.items() if k != "benchmark_df"))
+            sig.append((name, scalar))
+        return tuple(sig)
 
     def scan(
         self,

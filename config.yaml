@@ -82,6 +82,14 @@ signal_engine:
   # {'weak_bull', 'bear'} in its accepted_regimes without changing anything here.
 
   benchmark: '^GSPC'              # Yahoo Finance ticker for the regime benchmark (S&P 500)
+
+  # Persistent indicator cache (WF tuning speed-up). When set, prepare() reads/
+  # writes computed indicator series to per-ticker Parquet, keyed by a price
+  # content fingerprint + a hash of indicators.py, so a tuning sweep on static
+  # price data skips the ~35s recompute. Auto-invalidates on price refresh or any
+  # indicators.py edit. Empty '' disables it (live mode gains nothing).
+  indicator_cache_dir: './cache_indicators'
+
   regime_filter: true             # Set false to treat every day as strong_bull (WF experiments)
   regime_ema_primary: 200         # bear if benchmark close is below this EMA
   regime_ema_secondary: 50        # weak_bull if above primary but below this EMA

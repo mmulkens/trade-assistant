@@ -34,6 +34,7 @@ from __future__ import annotations
 import copy
 import sqlite3
 
+from dataclasses import dataclass
 from logging import Logger
 from pathlib import Path
 
@@ -51,6 +52,27 @@ from . import storage
 from . import driver
 from .walker import DataFrameWalker
 from .sim_pm import SimPositionManager
+
+
+@dataclass
+class SharedSetup:
+    """Threshold-independent, expensive resources reusable across a parameter sweep.
+
+    A parameter sweep that only varies gate *thresholds* recomputes the same
+    walker (price load), indicators (prepare), and benchmark regime on every run.
+    build_shared() computes them once; run(shared=...) reuses them, so only the
+    threshold-dependent work (signal index + the portfolio day loop) reruns.
+    Valid only across variants with identical *indicator* params (windows) —
+    changing a window param requires a fresh build_shared (indicators differ).
+    """
+
+    walker: DataFrameWalker
+    eligible: list
+    sim_dates: list
+    bench_full_df: pd.DataFrame
+    prepared_data: dict
+    regime_red: pd.Series
+    signature: tuple = ()   # indicator-param signature the prepared_data was built with
 
 
 class WalkForwardRunner:
@@ -102,8 +124,79 @@ class WalkForwardRunner:
     # Public API
     # -----------------------------------------------------------------------
 
-    def run(self, tickers: list[str]) -> str:
-        """Execute the full simulation. Returns the run_id string."""
+    def _compute_sim_dates(self, bench_full: pd.DataFrame) -> list:
+        """Benchmark-driven simulation dates (warmup-clipped or sim_start-clipped)."""
+        bench_idx = bench_full.index
+        if bench_idx.tz is not None:
+            bench_idx = bench_idx.tz_localize(None)
+
+        if len(bench_idx) < self._min_warmup_bars:
+            raise RuntimeError(
+                f"Benchmark has {len(bench_idx)} bars; need {self._min_warmup_bars} for warmup"
+            )
+
+        # Simulation starts after the warmup window, or at a manually configured date.
+        # sim_start from config clips the benchmark index so warmup still uses all
+        # bars before that date — indicator state is fully primed on day one.
+        cfg_sim_start: str = self._config["walk_forward"].get("sim_start", "") or ""
+        if cfg_sim_start:
+            cutoff = pd.Timestamp(cfg_sim_start)
+            sim_dates = [d for d in bench_idx if d >= cutoff]
+            if not sim_dates:
+                raise RuntimeError(f"sim_start '{cfg_sim_start}' is after the last benchmark date")
+            bars_before = sum(1 for d in bench_idx if d < cutoff)
+            if bars_before < self._min_warmup_bars:
+                raise RuntimeError(
+                    f"sim_start '{cfg_sim_start}' leaves only {bars_before} warmup bars "
+                    f"(need {self._min_warmup_bars})"
+                )
+        else:
+            sim_dates = list(bench_idx[self._min_warmup_bars:])
+
+        if not sim_dates:
+            raise RuntimeError("No simulation dates remain after the warmup period")
+        return sim_dates
+
+    def build_shared(self, tickers: list[str]) -> SharedSetup:
+        """Build the threshold-independent, expensive resources once.
+
+        Walker (price load), eligibility, sim dates, benchmark frame, the prepared
+        indicator set, and the benchmark MACD-red series — none of which depend on
+        gate thresholds.  Pass the result to run(shared=...) across a sweep to skip
+        rebuilding them.  Indicators are prepared with self._config's params, so a
+        sweep sharing this must vary only thresholds, not indicator windows.
+        """
+        logger = self._logger
+        all_tickers = list(set(tickers + [self._benchmark]))
+        walker = DataFrameWalker(all_tickers, self._cache_dir)
+
+        eligible = self._eligible_tickers(walker, tickers)
+        logger.info({"event": "wf_universe", "total_tickers": len(tickers),
+                     "eligible_tickers": len(eligible)})
+
+        bench_full = walker.get(self._benchmark)
+        if bench_full is None:
+            raise RuntimeError(f"Benchmark {self._benchmark!r} not in walker cache")
+        sim_dates = self._compute_sim_dates(bench_full)
+
+        # Full-history benchmark from the real cache (RS line + regime warm-up).
+        bench_full_df = real_cache.load(self._benchmark, self._cache_dir)
+        signal_engine = SignalEngine(self._config, logger, cache=walker)
+        logger.info({"event": "wf_preparing_indicators", "tickers": len(eligible)})
+        prepared_data = signal_engine.prepare(eligible, benchmark_df=bench_full_df)
+        logger.info({"event": "wf_indicators_ready", "tickers_prepared": len(prepared_data)})
+
+        regime_red = self._build_regime_red(bench_full_df)
+        return SharedSetup(walker, eligible, sim_dates, bench_full_df, prepared_data,
+                           regime_red, signal_engine.indicator_param_signature())
+
+    def run(self, tickers: list[str], shared: "SharedSetup | None" = None) -> str:
+        """Execute the full simulation. Returns the run_id string.
+
+        shared: optional pre-built resources from build_shared() to reuse across a
+        parameter sweep (skips walker/indicator/regime rebuild).  Built internally
+        when omitted, preserving the standard single-run behaviour.
+        """
         logger = self._logger
 
         # Build an isolated config where risk.db_path → wf_sim.db.
@@ -124,55 +217,15 @@ class WalkForwardRunner:
             conn.execute("DELETE FROM system_state")
             conn.commit()
 
-        # --- Build Walker ---
-        all_tickers = list(set(tickers + [self._benchmark]))
-        walker = DataFrameWalker(all_tickers, self._cache_dir)
-
-        # --- Filter to eligible universe ---
-        eligible = self._eligible_tickers(walker, tickers)
-        logger.info({
-            "event": "wf_universe",
-            "total_tickers": len(tickers),
-            "eligible_tickers": len(eligible),
-        })
-
-        # --- Determine simulation dates (benchmark-driven) ---
-        bench_full = walker.get(self._benchmark)
-        if bench_full is None:
-            raise RuntimeError(f"Benchmark {self._benchmark!r} not in walker cache")
-
-        bench_idx = bench_full.index
-        if bench_idx.tz is not None:
-            bench_idx = bench_idx.tz_localize(None)
-
-        if len(bench_idx) < self._min_warmup_bars:
-            raise RuntimeError(
-                f"Benchmark has {len(bench_idx)} bars; need {self._min_warmup_bars} for warmup"
-            )
-
-        # Simulation starts after the warmup window, or at a manually configured date.
-        # sim_start from config clips the benchmark index so warmup still uses all
-        # bars before that date — indicator state is fully primed on day one.
-        cfg_sim_start: str = self._config["walk_forward"].get("sim_start", "") or ""
-        if cfg_sim_start:
-            cutoff = pd.Timestamp(cfg_sim_start)
-            sim_dates = [d for d in bench_idx if d >= cutoff]
-            if not sim_dates:
-                raise RuntimeError(
-                    f"sim_start '{cfg_sim_start}' is after the last benchmark date"
-                )
-            # Ensure enough warmup bars exist before the cutoff
-            bars_before = sum(1 for d in bench_idx if d < cutoff)
-            if bars_before < self._min_warmup_bars:
-                raise RuntimeError(
-                    f"sim_start '{cfg_sim_start}' leaves only {bars_before} warmup bars "
-                    f"(need {self._min_warmup_bars})"
-                )
-        else:
-            sim_dates = list(bench_idx[self._min_warmup_bars:])
-
-        if not sim_dates:
-            raise RuntimeError("No simulation dates remain after the warmup period")
+        # --- Shared (threshold-independent) resources: reuse or build ---
+        if shared is None:
+            shared = self.build_shared(tickers)
+        walker        = shared.walker
+        eligible      = shared.eligible
+        sim_dates     = shared.sim_dates
+        bench_full_df = shared.bench_full_df
+        prepared_data = shared.prepared_data
+        regime_red    = shared.regime_red
 
         sim_start = sim_dates[0].strftime("%Y-%m-%d")
         sim_end   = sim_dates[-1].strftime("%Y-%m-%d")
@@ -189,6 +242,15 @@ class WalkForwardRunner:
         signal_engine = SignalEngine(wf_config, logger, cache=walker)
         risk_layer    = RiskLayer(wf_config, logger)
         sim_pm        = SimPositionManager(wf_config)
+
+        # Safety: reused shared prepared_data must have been built with the same
+        # indicator params as this variant (only gate thresholds may differ across
+        # a sweep).  A window-param change would make the cached indicators wrong.
+        if shared.signature and signal_engine.indicator_param_signature() != shared.signature:
+            raise RuntimeError(
+                "shared prepared_data was built with different indicator params than "
+                "this run's config — rebuild build_shared() for window-param changes"
+            )
 
         # In-memory map: ticker → wf_positions row id for currently open positions.
         # Required because storage.record_position_close / update_position_stop
@@ -214,25 +276,14 @@ class WalkForwardRunner:
 
         # Seed walker to the last bar before the first sim day so that the
         # first scan() call sees D-1 data (not D's bar, which hasn't opened yet).
+        # (walker is shared across a sweep; advance() is stateless so re-seeding
+        # back to the start each variant is safe.)
         walker.advance(sim_dates[0] - pd.Timedelta(days=1))
         prev_date_str: str = (sim_dates[0] - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
-        # --- Pre-compute all indicators for the full universe ---
-        # Reads full history from the real Parquet cache (not the walker) so
-        # prepared_data covers the entire simulation window. Each day loop
-        # iteration slices this data to prev_date_str — no recomputation.
-        # Benchmark is also loaded from real cache to provide RS line history.
-        bench_full_df = real_cache.load(self._benchmark, self._cache_dir)
-        logger.info({"event": "wf_preparing_indicators", "tickers": len(eligible)})
-        prepared_data = signal_engine.prepare(eligible, benchmark_df=bench_full_df)
-        logger.info({
-            "event": "wf_indicators_ready",
-            "tickers_prepared": len(prepared_data),
-        })
-
-        # Pre-compute the benchmark MACD regime ("red") state for every date —
-        # the trigger for per-position protection (see _build_regime_red).
-        regime_red = self._build_regime_red(bench_full_df)
+        # prepared_data / bench_full_df / regime_red come from `shared` (built once
+        # per sweep in build_shared) — indicators are threshold-independent, so a
+        # threshold sweep reuses them across variants.
 
         # Build the vectorized signal index once (fast path). as_of_dates is the
         # exact set of scan dates the day loop will request: the seed day (D-1 of
