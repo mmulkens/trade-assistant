@@ -7,7 +7,13 @@
       "PowerShell(python --version)",
       "PowerShell(python -c \"import typing, data_fetcher.fetcher as f; typing.get_type_hints\\(f.DataFetcher._fetch_with_retry\\)\")",
       "PowerShell(python \"C:\\\\Users\\\\matth\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-matth-trade-assistant\\\\bcaa7a99-3824-49dc-bf23-be8e823acd60\\\\scratchpad\\\\verify_fixes.py\")",
-      "PowerShell($env:PYTHONPATH = \"c:\\\\Users\\\\matth\\\\trade-assistant\"; python \"C:\\\\Users\\\\matth\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-matth-trade-assistant\\\\bcaa7a99-3824-49dc-bf23-be8e823acd60\\\\scratchpad\\\\verify_fixes.py\")"
+      "PowerShell($env:PYTHONPATH = \"c:\\\\Users\\\\matth\\\\trade-assistant\"; python \"C:\\\\Users\\\\matth\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-matth-trade-assistant\\\\bcaa7a99-3824-49dc-bf23-be8e823acd60\\\\scratchpad\\\\verify_fixes.py\")",
+      "Bash(PYTHONPATH=/c/Users/matth/trade-assistant python \"C:/Users/matth/AppData/Local/Temp/claude/c--Users-matth-trade-assistant/ea6eda8a-ef92-4153-a359-a4387cb93a6c/scratchpad/momentum_v2.py\")",
+      "Bash(grep -vcE '^#|^$' data_fetcher/tickers/sp500.txt)",
+      "Bash(grep -vE '^#|^$' data_fetcher/tickers/sp500.txt)",
+      "Bash(grep -vE '^#|^$' data_fetcher/tickers/nasdaq100.txt)",
+      "Bash(python sandbox/parse_membership.py)",
+      "Bash(python sandbox/fetch_fallen_angels.py)"
     ]
   }
 }

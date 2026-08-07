@@ -1,0 +1,13 @@
+changes file rows (spells)            : 562
+  ... overlapping 2013-01-01..2022-12-30   : 504
+
+today's sp500.txt tickers             : 499
+always-in core (never in file)        : 326
+
+in-window spells resolved by source:
+  today_list (bias 1, already cached) : 186
+  cached     (bias 2, free in ./cache): 50
+  to_fetch   (bias 2/3, need Yahoo)   : 268
+
+distinct data tickers (clean universe): 742
+distinct PermNos in-window            : 423
