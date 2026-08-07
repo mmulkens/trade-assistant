@@ -151,12 +151,38 @@ smarter rank (no in-sample edge, noise transfer). The only thing that ever helps
 crash/loser-avoidance, which is a **trend/regime** effect, not stock-*selection* alpha — so the
 index / trend-following track remains the recommended direction.
 
+---
+
+## `statistisch_toetsingsraamwerk_NL.md` — theory note (Dutch)
+
+Explains Timothy Masters' permutation-testing methodology (bar permutation, the exchangeability
+null, why drift is preserved, the re-optimise-inside-every-permutation rule) and the 4-step
+development process, plus the proposed two-tier framework for this repo. Written in Dutch as a
+reference for the project owner; the design decisions in Deel 5 are still open.
+
+---
+
+## Unrelated tenant: `marubozu_macd.py`
+
+Not part of the PIT pipeline — a standalone **event study** of a "MACD below zero + histogram
+red-but-rising + bullish Marubozu" reversal pattern on a short watchlist of highly liquid names
+(and on `^GSPC`), asked 2026-08. Verdict: **no edge** — the below-zero MACD is a mild positive,
+the Marubozu requirement is a measurable negative, and they cancel. Full writeup:
+`walk_forward/sim_results/marubozu_macd_study_2026-08.md`.
+
+Reusable bit: `perm_pvalue()` implements a **common-shift permutation null** (shift the whole
+event mask in time identically for every ticker, preserving cross-sectional clustering) evaluated
+exactly at all offsets by FFT cross-correlation instead of by sampling. Any future signal study on
+clustered events should use that null rather than a per-name random draw, which understates the
+variance.
+
 ## Outputs / regenerate
 ```
 python sandbox/parse_membership.py       # -> out/spells.csv, always_in_core.txt, to_fetch.csv
 python sandbox/fetch_fallen_angels.py    # -> cache_delisted/, out/fetch_coverage.csv  (network)
 python sandbox/momentum_pit.py           # -> out/momentum_pit_results.csv        (biased vs clean)
 python sandbox/momentum_blend_tune.py    # -> out/momentum_blend_results.csv       (Q2 blended rank)
+python sandbox/marubozu_macd.py --top 200   # -> out/marubozu_events.csv           (pattern study)
 ```
 `pit_common.py` is the shared, snapshotted PIT reconstruction (out/pit_cache/). `cache_delisted/`,
 `out/` are regenerable artifacts (safe to gitignore).
