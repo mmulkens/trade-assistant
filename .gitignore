@@ -26,6 +26,10 @@ reports/
 # Secrets / config overrides
 *.local.yaml
 
+# Ad-hoc analysis output — regenerable, conclusions live in the study .md files
+scratchpad_*
+sandbox/out/pit_cache/
+
 # Misc
 *.pdf
 *.docx

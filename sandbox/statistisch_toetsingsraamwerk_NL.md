@@ -519,7 +519,23 @@ executeerbare regel en hoort in de strategie. Maar wees hier streng:
 Met dagbars kennen we de volgorde binnen de dag niet, dus nemen we consequent de ongunstige
 lezing — ook wanneer één bar zowel stop als target raakt (dan telt de stop).
 
-### 6.6 Eerlijke waarschuwing: stops en volatiliteitsclustering
+### 6.6 Wat de permutatietoets NIET kan zien: look-ahead
+
+Een belangrijke ontdekking tijdens het bouwen. De voor de hand liggende positieve
+controle — een strategie die stiekem naar het rendement van morgen kijkt — **werkt niet**:
+
+> **Een permutatietoets kan look-ahead bias niet detecteren.**
+
+Een valsspelende regel buit de nepwereld even goed uit als de echte (hij gluurt naar
+wélke bar er nu naast ligt), scoort dus even hoog onder de nulhypothese, en komt uit op
+p ≈ 0,5. De toets vraagt of de *volgorde* van de bars informatie bevat die
+**achteruitkijkende** regels kunnen uitbuiten. Look-ahead moet je met code-review vangen,
+niet met statistiek.
+
+Daarom past `from_positions()` de verschuiving van één bar centraal toe, zodat geen enkele
+strategie hem individueel fout kan doen.
+
+### 6.7 Eerlijke waarschuwing: stops en volatiliteitsclustering
 
 Permutatie vernietigt ook volatiliteitsclustering, en stops zijn daar gevoelig voor. In de
 echte wereld komen grote bewegingen in trossen; in de nepwereld liggen ze gelijkmatig
@@ -552,3 +568,88 @@ Lopen die ver uiteen, dan is de vergelijking niet zuiver en moet de p-waarde met
 | **Sharpe-ratio** | Rendement gedeeld door volatiliteit — rendement per eenheid risico. |
 | **Profit factor** | Bruto winst gedeeld door bruto verlies. Boven 1 = winstgevend. |
 | **Exchangeable (verwisselbaar)** | Eigenschap waarbij elke volgorde van de waarnemingen even waarschijnlijk is. |
+
+---
+
+## Deel 7 — Wat het gebouwde raamwerk opleverde (2026-08-07)
+
+Het pakket staat in `stats_framework/`; de technische documentatie is
+`stats_framework/stats_framework.md`. Twee ontwerpbeslissingen uit Deel 5 moesten worden
+bijgesteld zodra het ding draaide — beide om een leerzame reden.
+
+### 7.1 Correctie: profit factor is blind voor sizing
+
+PF is **schaal-invariant**: vermenigvuldig alle rendementen met een factor en PF verandert
+niet. Volatiliteitsschaling vermenigvuldigt met een *tijdsvariërende* factor, en PF beweegt
+nauwelijks mee. Op de volscale-controle koos de optimizer daardoor de **minst** geschaalde
+variant (exposure 0,99 — gewoon buy-and-hold) en kwam p uit op 0,60.
+
+De maatstaf is nu **per strategie** ingesteld: `pf` voor strategieën met discrete trades
+(elke trade is winst of verlies), `sharpe` voor continue exposure. Dat mag, juist omdat
+scores nooit tussen strategieën vergeleken worden — alleen met de eigen permutaties.
+
+### 7.2 Correctie: permutatie ziet geen look-ahead
+
+Zie §6.6. De positieve controle werd daarom **volatiliteitsschaling** in plaats van een
+orakel-strategie.
+
+### 7.3 Detectiekracht — het belangrijkste getal
+
+Op synthetische data met geïnjecteerde trend van bekende sterkte (gemeten bij de bouw
+op 2026-08-07; regime-wisselende drift, gemiddelde duur 60 bars, dagvolatiliteit 1,1%):
+
+| sterkte | echte Sharpe | null-gemiddelde | p | seeds significant |
+|---|---|---|---|---|
+| 0,00 | 0,242 | 0,291 | 0,426 | 0/3 |
+| 0,05 | 0,366 | 0,354 | 0,356 | 0/3 |
+| 0,10 | 0,630 | 0,442 | 0,099 | 1/3 |
+| 0,20 | 1,657 | 0,682 | **0,010** | **3/3** |
+| 0,40 | 3,250 | 1,210 | **0,010** | **3/3** |
+
+**De machinerie klopt in beide richtingen:** bij sterkte 0 vindt hij correct níets, en vanaf
+sterkte 0,20 detecteert hij betrouwbaar. De drempel ligt rond 0,15-0,20, wat op deze
+steekproefgrootte neerkomt op een in-sample Sharpe van ongeveer 1,5.
+
+Dat is een hoge lat, en het is het nuttigste getal uit deze hele exercitie: **op één
+instrument over acht jaar met een bescheiden rooster zijn subtiele effecten simpelweg niet
+te bewijzen.** Meer data (een panel) is de knop om daaraan te draaien.
+
+### 7.4 De drie echte runs
+
+| strategie | rol | statistiek | null-gem. | p | uitkomst |
+|---|---|---|---|---|---|
+| `volscale` | positieve controle | Sharpe 0,911 | 0,897 | 0,348 | zakt |
+| `marubozu` | negatieve controle | PF 4,122 | 2,610 | 0,080 | zakt (correct) |
+| `trend` | echte kandidaat | Sharpe 0,702 | 0,718 | 0,527 | zakt |
+
+**`marubozu` is de leerzaamste regel.** De in-sample profit factor is **4,12** — een getal
+dat eruitziet als een afgewerkt product. De toets laat zien dat een zoektocht over 36
+combinaties op pure ruis routineus PF 2,61 oplevert, en dat 4,12 in 8% van de gevallen door
+toeval ontstaat. We wéten uit de diepgaande studie dat dit patroon geen edge heeft — het
+raamwerk beoordeelde dus correct een resultaat dat anders zeer verleidelijk was geweest.
+
+**`volscale` zakte, en dat is een echt resultaat, geen bug.** Vol-scaling tilt Sharpe wel
+degelijk van 0,777 (buy-and-hold) naar 0,911. Maar de selectie over 16 combinaties alléén
+tilt de *gepermuteerde* nulverdeling al naar 0,897 — vrijwel de hele schijnbare verbetering
+is zoekbias. Het effect is echt en te klein om op deze steekproef te bewijzen.
+
+**`trend` scoorde ónder zijn eigen nulverdeling** (0,702 tegen 0,718), consistent met de
+benchmarkstudie van 2026-07 waar de 200d-filter zowel op rendement als op
+rendement/drawdown onderdeed voor buy-and-hold.
+
+### 7.5 De trade-count diagnose
+
+Stap 2 rapporteert het aantal trades echt versus gepermuteerd, omdat permutatie ook
+volatiliteitsclustering vernietigt (§6.7). Grote afwijking = de twee werelden zijn niet
+zuiver vergelijkbaar:
+
+- `marubozu` 39 tegen 50 — mild
+- `trend` 72 tegen 37 — **groot**; echte data kruist een voortschrijdend gemiddelde veel
+  vaker dan gepermuteerde data, dus die p-waarde verdient extra scepsis
+
+### 7.6 Conclusie van de ijking
+
+Het raamwerk is bruikbaar en eerlijk: het vindt niets waar niets is, en het vindt wél iets
+zodra het er duidelijk genoeg in zit. De prijs is dat we nu wéten hoe hoog de lat ligt —
+en dat de lat hoog is. Dat is geen tegenvaller maar precies de informatie die we misten bij
+VCP, momentum en het Marubozu-patroon.
