@@ -256,6 +256,18 @@ what the failure *taught*, not just that it failed.
 - **Permutation cannot detect look-ahead or survivorship.** Code review and
   point-in-time data respectively.
 
+## Running a phase in a subagent
+
+The `strategy-phase` agent executes one phase and returns its checkpoint report. Use
+it when a phase involves heavy data loading, long runs or noisy script output that
+does not belong in the main conversation — it absorbs that and returns only the
+numbers.
+
+One phase per invocation, always. A subagent cannot stop and wait for a decision, so
+handing it a whole study would silently remove every checkpoint. The stops, and the
+decisions they exist for, stay in the main conversation. Its report is not shown to
+the user directly — relay what matters.
+
 ## Where things are
 
 | | |
