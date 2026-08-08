@@ -43,6 +43,10 @@ class VolScale(Strategy):
     name = "volscale"
     warmup = 250
     min_trades = 1
+    # Calibration controls test the instrument, not the market, so the per-year rate
+    # floor is switched off for them: it is calibrated for panel studies and would
+    # disqualify every configuration of a single-ticker control.
+    min_trades_per_year = 0.0
     objective = "sharpe"   # PF is blind to sizing edges — see metrics.score()
     param_space = {
         "lookback": [10, 20, 40, 60],       # bars of realised vol

@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from .metrics import concentration
 from .metrics import score as score_of
 from .metrics import summarise
 from .permute import permute
@@ -66,17 +67,28 @@ def _length(data) -> int:
 # Optimisation — the atom every step is built from
 # ---------------------------------------------------------------------------
 
-def optimize(strategy: Strategy, data) -> OptResult:
+def optimize(strategy: Strategy, data, collect: list | None = None) -> OptResult:
     """Run the full grid and return the best-scoring configuration.
 
-    Ties are broken by first-seen, and grid() is deterministic, so the same data
-    always yields the same winner — important for reproducibility across the
-    thousands of runs a permutation test performs.
+    Ties are broken by first-seen, and the enumeration order is deterministic, so
+    the same data always yields the same winner — important for reproducibility
+    across the thousands of runs a permutation test performs, and it lets callers
+    compare configuration k across permutations by position.
+
+    `collect`, when given, receives (params, score, n_trades) for EVERY
+    configuration — the evidence behind the headline number.
     """
+    # Derived from the window actually being optimised, so the floor means the same
+    # thing on a full in-sample slice and on a short walk-forward train window.
+    floor = strategy.trade_floor(_length(data))
     best = OptResult(params={}, score=float("-inf"))
-    for params in strategy.grid():
-        res = strategy.simulate(data, **params)
-        s = score_of(res, strategy.min_trades, strategy.objective)
+    fast = strategy.simulate_grid(data)
+    pairs = fast if fast is not None else (
+        (params, strategy.simulate(data, **params)) for params in strategy.grid())
+    for params, res in pairs:
+        s = score_of(res, floor, strategy.objective)
+        if collect is not None:
+            collect.append((dict(params), s, res.n_trades))
         if s > best.score:
             best = OptResult(params=dict(params), score=s, detail=summarise(res))
     return best
@@ -92,7 +104,8 @@ def optimize(strategy: Strategy, data) -> OptResult:
 FLOOR = {"pf": 1.0, "sharpe": 0.3}
 
 
-def step1_in_sample(strategy: Strategy, data, threshold: float | None = None) -> StepResult:
+def step1_in_sample(strategy: Strategy, data, threshold: float | None = None,
+                    collect: list | None = None) -> StepResult:
     """Optimise on the in-sample data and check the winner clears a floor.
 
     This proves nothing — it is a sieve.  A strategy that cannot look good even
@@ -101,11 +114,22 @@ def step1_in_sample(strategy: Strategy, data, threshold: float | None = None) ->
     """
     if threshold is None:
         threshold = FLOOR[strategy.objective]
-    best = optimize(strategy, data)
+    best = optimize(strategy, data, collect=collect)
     ok = np.isfinite(best.score) and best.score >= threshold
+
+    # Re-run the winner to recover its trade positions, then measure how bunched in
+    # time they are.  A high concentration means the headline number rests on a
+    # handful of months, whatever the trade count says.
+    conc = {}
+    if best.params:
+        res = strategy.simulate(data, **best.params)
+        cal = (data if isinstance(data, pd.DataFrame) else
+               (next(iter(data.values())) if isinstance(data, dict) else data[0])).index
+        conc = concentration(getattr(res, "bar_index", None), cal)
+
     return StepResult("1. in-sample excellence", ok, best.score,
                       detail={"params": best.params, **best.detail,
-                              "threshold": threshold})
+                              "threshold": threshold, **conc})
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +138,7 @@ def step1_in_sample(strategy: Strategy, data, threshold: float | None = None) ->
 
 def step2_is_mcpt(strategy: Strategy, data, n_perm: int = 200, seed: int = 0,
                   mode: str = "component", alpha: float = 0.05,
-                  progress=None) -> StepResult:
+                  progress=None, sink: dict | None = None) -> StepResult:
     """Monte Carlo permutation test of the whole optimisation.
 
     Permutation starts at strategy.warmup so indicators initialise on real history.
@@ -124,13 +148,31 @@ def step2_is_mcpt(strategy: Strategy, data, n_perm: int = 200, seed: int = 0,
 
     null = np.empty(n_perm)
     diag_trades = np.empty(n_perm)
+    # `sink` captures the whole (permutation x configuration) surface, not just its
+    # maxima, so the null can afterwards be inspected per configuration.
+    grid_scores, grid_trades, best_rows, order = [], [], [], None
     for k in range(n_perm):
         synthetic = permute(data, start=strategy.warmup, seed=rng, mode=mode)
-        best = optimize(strategy, synthetic)
+        per_cfg = [] if sink is not None else None
+        best = optimize(strategy, synthetic, collect=per_cfg)
         null[k] = best.score
         diag_trades[k] = best.detail.get("trades", np.nan)
+        if sink is not None:
+            if order is None:
+                order = [p for p, _, _ in per_cfg]
+            grid_scores.append([s for _, s, _ in per_cfg])
+            grid_trades.append([n for _, _, n in per_cfg])
+            best_rows.append({"perm": k, "score": best.score,
+                              "trades": best.detail.get("trades"), **best.params})
         if progress:
             progress(k + 1, n_perm)
+
+    if sink is not None:
+        # -inf marks disqualified configs; store as NaN so the parquet stays numeric.
+        sc = np.array(grid_scores, dtype=float)
+        sc[~np.isfinite(sc)] = np.nan
+        sink.update(order=order, scores=sc,
+                    trades=np.array(grid_trades, dtype=np.int64), best=best_rows)
 
     finite = null[np.isfinite(null)]
     # The +1s make the p-value valid rather than merely descriptive: with a finite

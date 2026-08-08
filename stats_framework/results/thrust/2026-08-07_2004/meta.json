@@ -1,0 +1,51 @@
+{
+  "strategy": "thrust",
+  "dataset": "500 names",
+  "start": "2013-01-01",
+  "split": "2020-01-01",
+  "grid": 1176,
+  "perms": 200,
+  "mode": "bar",
+  "seed": 0,
+  "alpha": 0.05,
+  "min_trades": 100,
+  "warmup": 25,
+  "objective": "pf",
+  "bars": 3406,
+  "in_sample_bars": 1762,
+  "param_space": {
+    "body_min": [
+      0.9,
+      0.91,
+      0.92,
+      0.93,
+      0.94,
+      0.95,
+      0.96
+    ],
+    "vol_mult": [
+      1.4,
+      1.5,
+      1.6,
+      1.7,
+      1.8,
+      1.9,
+      2.0
+    ],
+    "hold": [
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "prev": [
+      "any_green",
+      "solid",
+      "indecision"
+    ]
+  }
+}

@@ -11,12 +11,19 @@ from __future__ import annotations
 W = 84
 
 
-def header(strategy, dataset: str, bars: int, grid: int, n_perm: int, mode: str) -> None:
+def header(strategy, dataset: str, bars: int, grid: int, n_perm: int, mode: str,
+           floor: int | None = None) -> None:
     print("=" * W)
     print(f"STATISTICAL STUDY — {strategy.name}")
     print("=" * W)
     print(f"  dataset        {dataset}   ({bars} bars)")
-    print(f"  grid           {grid} configurations   min_trades {strategy.min_trades}"
+    # The floor is derived per window, so print the effective number AND what it was
+    # derived from — otherwise the same strategy appears to change its rules between
+    # the in-sample slice and the shorter walk-forward windows.
+    made_of = (f" ({strategy.min_trades} abs / {strategy.min_trades_per_year:g} per yr)"
+               if strategy.min_trades_per_year else "")
+    shown = strategy.min_trades if floor is None else floor
+    print(f"  grid           {grid} configurations   min_trades {shown}{made_of}"
           f"   warmup {strategy.warmup}")
     print(f"  permutations   {n_perm}   mode '{mode}'   "
           f"(p floor {1 / (n_perm + 1):.4f})")
@@ -31,10 +38,21 @@ def step_line(r) -> None:
     if "params" in d:
         print(f"      best params      {d['params']}")
     if "trades" in d and d["trades"] is not None:
-        print(f"      trades {d['trades']}   exposure "
-              f"{d.get('exposure', float('nan')):.2f}   "
-              f"total {d.get('total', float('nan')):+.1%}   "
-              f"maxDD {d.get('maxdd', float('nan')):+.1%}")
+        bits = [f"trades {d['trades']}"]
+        for label, key, fmt in (("exposure", "exposure", "{:.2f}"),
+                                ("per trade", "per_trade", "{:+.3%}"),
+                                ("win", "win_rate", "{:.1%}"),
+                                ("total", "total", "{:+.1%}"),
+                                ("maxDD", "maxdd", "{:+.1%}")):
+            v = d.get(key)
+            if v is not None and v == v:          # skip NaN / unavailable
+                bits.append(f"{label} {fmt.format(v)}")
+        print("      " + "   ".join(bits))
+    if "top1_share" in d:
+        flag = "  <-- one-event risk" if d["top1_share"] > 0.15 else ""
+        print(f"      concentration    busiest month {d['top1_share']:.1%}   "
+              f"top-5 {d['top5_share']:.1%}   spread over {d['months']} months "
+              f"(n_eff {d['n_eff_months']:.1f}){flag}")
     if "null_mean" in d:
         print(f"      null mean {d['null_mean']:.3f}   "
               f"over {d['n_perm']} permutations")
@@ -49,12 +67,20 @@ def step_line(r) -> None:
               f"   {d['trades']} trades")
 
 
-def verdict(results, n_prior: int) -> str:
-    """Overall call, with a reminder of how many families we have already tried."""
+def verdict(results, n_prior: int, complete: bool = True) -> str:
+    """Overall call, with a reminder of how many families we have already tried.
+
+    `complete` is False when the run was truncated (e.g. --step1-only).  Passing a
+    sieve is not survival, and saying so would invite exactly the false confidence
+    the framework exists to prevent.
+    """
     print("=" * W)
     gated = [r for r in results if r.passed is not None]
     survived = all(r.passed for r in gated) and bool(gated)
-    if survived:
+    if survived and not complete:
+        line = ("INCONCLUSIVE — cleared the in-sample sieve only. This proves nothing; "
+                "step 2 is the test.")
+    elif survived:
         line = "SURVIVED all gates — candidate for Tier 2 (walk_forward/) confirmation"
     else:
         first = next(r for r in gated if not r.passed)

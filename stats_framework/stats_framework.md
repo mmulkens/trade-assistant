@@ -98,7 +98,7 @@ through fills at the open. Same-bar stop/target ties resolve to the stop.
 
 ---
 
-## Two design corrections the calibration forced
+## Four design corrections the runs forced
 
 ### 1. Profit factor is blind to sizing edges
 
@@ -122,6 +122,54 @@ Permutation tests ask whether the *ordering* of bars carries information exploit
 by **backward-looking** rules. Look-ahead must be caught by code review, not
 statistics. Hence `from_positions()` applies the one-bar shift centrally, so no
 strategy can get it wrong individually.
+
+### 3. The max-over-grid null is won by the cells nearest the trade floor
+
+`thrust` searched 1176 configurations at `min_trades = 100` and had to clear a null
+of **PF 2.275**. Inspecting which cell won that maximum in each of the 200
+permutations explains why:
+
+| | |
+|---|---|
+| trades in the winning null cell | median **124** |
+| share of null winners with < 150 trades | **72%** |
+| qualifying cells: real vs permuted | 973 vs 913 |
+
+The maximum is claimed by whichever cell sits closest to the floor, where profit
+factor is noisiest — and with ~900 admissible cells such an outlier is certain.
+Note the null did **not** have more cells to choose from; the inflation is entirely
+the dispersion of PF at low trade counts.
+
+**The height of the null is set by how many noisy cells the search admits, not by
+how good the idea is.** Two levers lower it: raise `min_trades` so every cell is
+individually reliable, or cut dimensions. Adding *resolution* to an existing
+dimension stays cheap — neighbouring cells are correlated and the permutation
+prices that correctly — but adding cells that sit near the trade floor is not.
+
+The corollary drove `hawkes_vol`'s design: 15 cells rather than 1176, and Sharpe on
+a per-bar exposure stream rather than PF on discrete trades, because a per-bar
+stream has thousands of observations per cell and the lottery cannot form.
+
+### 4. Adaptive percentile thresholds keep the two worlds comparable
+
+`vcp_compression` tested rolling statistics against **fixed** thresholds and its
+gates fired 0.57x as often on permuted bars: the two sides were different
+populations and the p-value meant nothing. `hawkes_vol` tested against **rolling
+percentiles of the statistic itself**, and the measured result was:
+
+| | real vs permuted |
+|---|---|
+| entries | 1.24x – 2.01x (permuted has far more) |
+| **time in market** | **0.39 vs 0.40** |
+
+Self-normalising thresholds move the distortion from *population size* to
+*turnover*. Entry counts still diverge — real volatility clusters so the statistic
+makes long excursions, while permuted volatility flickers — but the quantity a
+per-bar Sharpe actually depends on is matched to within a few percent.
+
+**Design rule: when selecting on the tail of a rolling statistic, use an adaptive
+percentile rather than a fixed number, and score an exposure stream rather than a
+trade count.** That is the difference between a distorted test and a readable one.
 
 ---
 
@@ -158,6 +206,9 @@ More data (a panel) is the lever that lowers it.
 | `volscale` | positive control | Sharpe 0.911 | 0.897 | 0.348 | fails |
 | `marubozu` | negative control | PF 4.122 | 2.610 | 0.080 | fails (correct) |
 | `trend` | real candidate | Sharpe 0.702 | 0.718 | 0.527 | fails |
+| `vcp_compression` | real candidate | PF 2.485 | — | 0.328 | fails; null mis-specified (see below) |
+| `thrust` | real candidate | PF 1.450 | 2.275 | **1.000** | fails; every permutation beat it |
+| `hawkes_vol` | real candidate | Sharpe −0.157 | — | — | fails **step 1**; no permutation spent |
 
 **`marubozu` is the most instructive line in this document.** Its in-sample profit
 factor is **4.12** — a number that looks like a finished product. The permutation
@@ -229,6 +280,31 @@ it never shows up in the p-value.
 
 Calibration strategies (`volscale`, `marubozu`) are excluded from the tally: they
 test the instrument, not the market.
+
+## Which strategies this can test at all
+
+Worth checking BEFORE building anything: several attractive ideas are structurally
+untestable here and would waste a run.
+
+Permutation preserves each bar's own geometry and each ticker's entire multiset of
+bars — so total drift, unconditional volatility, and **the sum of any per-bar
+quantity** all survive exactly. It destroys only relationships *between bars at
+different times*. Hence:
+
+| | examples | why |
+|---|---|---|
+| **testable** | time-series momentum / trend, volatility timing, short-term reversal, calendar seasonality | the edge lives in temporal ordering, which is exactly what is destroyed |
+| **not testable** | look-ahead bias; the low-volatility anomaly and other unconditional cross-sectional characteristics; the overnight-vs-intraday split | a cheating rule exploits synthetic data just as well; each name's own return distribution is preserved; the sum of gaps is preserved exactly |
+| **distorted** | compression / extreme-range filters, and anything selecting the **tail** of a rolling statistic | permutation shrinks the dispersion of rolling statistics, so such signals fire far less often in the null world |
+
+The trade-count diagnostic is what detects the third row: `volscale` scored 1 vs 1
+(continuous exposure, nothing to distort), `vcp_compression` 0.57 (half as many
+signals in the null world, making the comparison invalid — see
+`results/vcp_compression/`).
+
+A useful shortcut: **would this strategy's P&L change at all if the bars were
+shuffled?** If it depends only on quantities permutation preserves, the answer is no
+and the test cannot say anything.
 
 ## What this does not fix
 

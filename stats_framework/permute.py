@@ -21,9 +21,9 @@
 # The series is then rebuilt cumulatively from the last real close before the
 # permuted region.
 #
-# What survives:  the distribution of gaps, bodies, ranges and candle shapes, and
-#                 — exactly — the total drift over the permuted region (see
-#                 preserves_drift() and the note below).
+# What survives:  the distribution of gaps, bodies, ranges and candle shapes, the
+#                 secular volume level path, and — exactly — the total drift over
+#                 the permuted region (see preserves_drift() and the note below).
 # What is destroyed: trends, momentum, mean reversion, volatility clustering,
 #                 seasonality; i.e. all serial dependence.
 #
@@ -47,6 +47,11 @@ import numpy as np
 import pandas as pd
 
 OHLC = ("open", "high", "low", "close")
+
+# Window for the volume level baseline (see _rebuild).  Must sit well above any
+# indicator window a strategy might use (dry-up ratios run 4-20 bars) so the
+# baseline captures the secular drift without absorbing the signal being tested.
+VOL_BASELINE = 63
 
 # A panel is any collection of frames; dict keys (tickers) are preserved on output.
 PanelLike = Union[pd.DataFrame, Sequence[pd.DataFrame], Mapping[str, pd.DataFrame]]
@@ -139,10 +144,28 @@ def _rebuild(df: pd.DataFrame, start: int, comp: dict[str, np.ndarray],
     out.loc[idx, "low"] = np.exp(open_log + lo)
     out.loc[idx, "close"] = np.exp(close_log)
     if "volume" in out.columns:
-        # Volume is a property of the bar, so it travels with the intrabar triplet
-        # rather than being left behind on a date it no longer belongs to.
-        vol = out["volume"].to_numpy()
-        out.loc[idx, "volume"] = vol[start:][bar_order]
+        # Volume travels with the intrabar triplet — it belongs to the bar, not to
+        # the date it happened to sit on.
+        #
+        # But it must be permuted RELATIVE to its local level, exactly as prices are.
+        # Volume is strongly non-stationary (AAPL's median daily volume was 2.6x
+        # higher in 2013 than in 2020), so shuffling raw levels drops 2013 volume
+        # next to 2020 volume and inflates the dispersion inside every rolling
+        # window.  Measured effect of doing that: a 4d/20d dry-up ratio below 0.70
+        # fired on 6.1% of real bars but 12.3% of permuted ones — a doubled signal
+        # rate created purely by the null construction.
+        #
+        # So: split volume into a slow level and a fast ratio, shuffle only the
+        # ratio, and put the original level back. The level path survives intact
+        # just like the price path does.
+        vol = out["volume"].astype(float)
+        base = vol.rolling(VOL_BASELINE, min_periods=1, center=True).median()
+        base = base.replace(0, np.nan).ffill().bfill()
+        ratio = (vol / base).to_numpy()
+        # Cached volume is int64; the rebuilt series is fractional, so widen the
+        # column rather than truncating every bar back to an integer.
+        out["volume"] = vol
+        out.loc[idx, "volume"] = base.to_numpy()[start:] * ratio[start:][bar_order]
     assert m == len(idx)
     return out
 

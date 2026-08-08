@@ -1,0 +1,30 @@
+{
+  "strategy": "hawkes_vol",
+  "dataset": "500 names",
+  "start": "2013-01-01",
+  "split": "2020-01-01",
+  "grid": 15,
+  "perms": 200,
+  "mode": "bar",
+  "seed": 0,
+  "alpha": 0.05,
+  "min_trades": 100,
+  "warmup": 336,
+  "objective": "sharpe",
+  "bars": 3406,
+  "in_sample_bars": 1762,
+  "param_space": {
+    "lookback": [
+      42,
+      84,
+      168
+    ],
+    "kappa": [
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.5
+    ]
+  }
+}

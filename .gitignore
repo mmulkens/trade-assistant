@@ -30,6 +30,12 @@ reports/
 scratchpad_*
 sandbox/out/pit_cache/
 
+# Raw permutation surfaces (permutations x configurations).  Multi-MB per run and
+# grows with every study; reproducible from the seed recorded in meta.json.  The
+# derived evidence — per-config p-values, null maxima, the step-1 grid — is CSV and
+# stays in the repo.
+stats_framework/results/**/step2_grid.parquet
+
 # Misc
 *.pdf
 *.docx

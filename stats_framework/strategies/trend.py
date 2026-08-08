@@ -29,6 +29,7 @@ class TrendFilter(Strategy):
     name = "trend"
     warmup = 250            # longest SMA in the grid
     min_trades = 10
+    min_trades_per_year = 0.0   # single-ticker study on ^GSPC — see volscale.py
     objective = "sharpe"
     param_space = {
         "sma": [50, 100, 150, 200, 250],

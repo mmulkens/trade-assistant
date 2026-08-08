@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 # Returned instead of +inf when a config never loses.  Keeps the optimiser's
 # comparisons total (inf == inf ties are unorderable) while still ranking such a
@@ -85,8 +86,57 @@ def score(result, min_trades: int, objective: str = "pf") -> float:
     return OBJECTIVES[objective](result.returns)
 
 
+def concentration(bar_index, calendar) -> dict:
+    """How bunched in time are these trades?
+
+    A large trade count is not a large body of evidence if the trades all fall in
+    one turbulent stretch: gapfade's best configuration had 1923 trades of which 779
+    were in March 2020, and its profit factor collapsed from 3.10 to 1.23 once that
+    month was removed. `min_trades` cannot see this; this can.
+
+    Returns the share of trades in the single busiest month and in the busiest five,
+    plus an effective sample size — Kish's n_eff = (sum w)^2 / sum(w^2) over monthly
+    counts, i.e. how many evenly-filled months the sample is really worth.
+    """
+    if bar_index is None or len(bar_index) == 0:
+        return {}
+    months = pd.Series(pd.DatetimeIndex(calendar)[np.asarray(bar_index)]).dt.to_period("M")
+    counts = months.value_counts().to_numpy().astype(float)
+    total = counts.sum()
+    order = np.sort(counts)[::-1]
+    return {"top1_share": float(order[0] / total),
+            "top5_share": float(order[:5].sum() / total),
+            "months": int(len(counts)),
+            "n_eff_months": float(total ** 2 / (counts ** 2).sum())}
+
+
 def summarise(result) -> dict:
+    """Report only the statistics the return stream can actually support.
+
+    Two kinds of stream reach this function and they support different things:
+      per-BAR  — a time-ordered series; an equity curve, drawdown and annualised
+                 Sharpe are all meaningful
+      per-TRADE — an unordered collection of overlapping trades across tickers;
+                 compounding them is meaningless, so total return, drawdown and
+                 annualised Sharpe are withheld and per-trade statistics reported
+
+    Profit factor is order-independent and valid for both.
+    """
     r = result.returns
-    return {"pf": profit_factor(r), "sharpe": sharpe(r), "total": total_return(r),
-            "maxdd": max_drawdown(r), "trades": result.n_trades,
-            "exposure": result.exposure}
+    out = {"pf": profit_factor(r), "trades": result.n_trades,
+           "exposure": result.exposure}
+    finite = r[np.isfinite(r)]
+
+    if getattr(result, "aggregated", False):
+        # Only the ratio survives pre-aggregation; anything else computed from two
+        # summed buckets would be a confident-looking wrong number.
+        out.update(sharpe=float("nan"), total=float("nan"), maxdd=float("nan"),
+                   per_trade=float("nan"), win_rate=float("nan"))
+    elif not getattr(result, "sequential", True):
+        out.update(sharpe=float("nan"), total=float("nan"), maxdd=float("nan"),
+                   per_trade=float(finite.mean()) if finite.size else float("nan"),
+                   win_rate=float((finite > 0).mean()) if finite.size else float("nan"))
+    else:
+        out.update(sharpe=sharpe(r), total=total_return(r), maxdd=max_drawdown(r),
+                   per_trade=float("nan"), win_rate=float("nan"))
+    return out

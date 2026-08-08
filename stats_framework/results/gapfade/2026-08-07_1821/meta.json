@@ -1,0 +1,36 @@
+{
+  "strategy": "gapfade",
+  "dataset": "200 names",
+  "start": "2013-01-01",
+  "split": "2021-01-01",
+  "grid": 48,
+  "perms": 200,
+  "mode": "bar",
+  "seed": 0,
+  "alpha": 0.05,
+  "min_trades": 100,
+  "warmup": 25,
+  "objective": "pf",
+  "bars": 3406,
+  "in_sample_bars": 2015,
+  "param_space": {
+    "gap_max": [
+      -0.0075,
+      -0.01,
+      -0.015,
+      -0.02,
+      -0.025,
+      -0.03,
+      -0.04,
+      -0.05
+    ],
+    "hold": [
+      1,
+      2,
+      3,
+      5,
+      10,
+      20
+    ]
+  }
+}

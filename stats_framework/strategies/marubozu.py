@@ -35,6 +35,7 @@ class MarubozuBracket(Strategy):
     name = "marubozu"
     warmup = 100            # MACD 12/26/9 needs ~50 bars to settle; 100 is safe
     min_trades = 30
+    min_trades_per_year = 0.0   # calibration control on one ticker — see volscale.py
     param_space = {
         "body": [0.6, 0.7, 0.8, 0.9],       # body / range of the signal candle
         "timeout": [5, 10, 20],             # bars before giving up and exiting at close

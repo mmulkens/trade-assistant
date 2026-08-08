@@ -50,6 +50,22 @@ class SimResult:
     returns: np.ndarray
     n_trades: int
     exposure: float = float("nan")
+    # True when `returns` is a pre-aggregated stand-in (gross win / gross loss)
+    # rather than the real per-trade vector.  Profit factor and the trade count are
+    # still exact; anything path-dependent (equity curve, Sharpe, drawdown) is NOT
+    # recoverable from it and must be reported as unavailable, never computed.
+    aggregated: bool = False
+    # True when `returns` is a time-ordered per-BAR stream (an equity curve can be
+    # compounded from it).  False for a per-TRADE collection: those trades overlap
+    # in time and across tickers, so compounding them sequentially is meaningless —
+    # it produced a "+9.5e45% total return" before this existed.  Profit factor is
+    # order-independent and stays valid either way.
+    sequential: bool = True
+    # Row positions of the trades, when the strategy can supply them.  Trade COUNT
+    # is a poor measure of evidence: gapfade's winning configuration had 1923 trades
+    # but 40% of them fell in a single month, so min_trades passed something that was
+    # really one event.  Concentration is what catches that.
+    bar_index: np.ndarray | None = None
 
 
 class Strategy:
@@ -58,13 +74,31 @@ class Strategy:
     warmup     — bars of real history the rules need before the first decision.
                  Also the permutation start: everything before it stays real so
                  indicators never initialise on synthetic garbage.
-    min_trades — configs producing fewer are disqualified during optimisation.
-                 Must be chosen BEFORE looking at results.
     """
 
     name: str = "unnamed"
     warmup: int = 250
-    min_trades: int = 30
+
+    # THE TRADE FLOOR HAS TWO JOBS AND NEEDS TWO NUMBERS.  Both must hold, so the
+    # binding one is the maximum (see trade_floor).  Both are fixed BEFORE any result.
+    #
+    #   min_trades          — ABSOLUTE reliability of a single cell.  Measured by
+    #     bootstrapping a real trade population with its mean removed, so the true
+    #     edge is exactly zero: at 50 trades 16% of cells still reach PF 1.5 and 4.7%
+    #     reach 2.0; at 100 that falls to 7.9% and 0.9%.  Below ~100 the optimiser's
+    #     maximum is mostly picking whichever thin cell got lucky, and since the null
+    #     is that same maximum, a lower floor does not lower the bar — it raises it.
+    #
+    #   min_trades_per_year — RATE, so the floor means the same thing on a 7-year
+    #     in-sample slice and on a 1000-bar walk-forward window.  An absolute-only
+    #     floor silently becomes a far harsher filter inside walk_forward(), where
+    #     folds that qualify nothing are skipped entirely — so steps 3 and 4 would
+    #     test a stricter procedure than the one steps 1 and 2 validated.
+    #
+    # Together they also imply a minimum amount of history: 100 absolute at 25/year
+    # cannot be satisfied by less than four years.
+    min_trades: int = 100
+    min_trades_per_year: float = 25.0
     # "pf" for discrete-trade strategies, "sharpe" for continuous exposure.
     # Profit factor is scale-invariant and therefore blind to sizing edges — see
     # metrics.score().  Declared per strategy because scores are only ever
@@ -72,8 +106,32 @@ class Strategy:
     objective: str = "pf"
     param_space: dict[str, Sequence] = {}
 
+    def trade_floor(self, n_bars: int, bars_per_year: int = 252) -> int:
+        """Effective minimum trade count for a window of `n_bars`.
+
+        Warmup bars cannot produce trades, so the rate applies to the tradeable
+        remainder rather than the raw window length.
+        """
+        usable = max(n_bars - self.warmup, 0)
+        return int(max(self.min_trades,
+                       round(self.min_trades_per_year * usable / bars_per_year)))
+
     def simulate(self, data, **params) -> SimResult:
         raise NotImplementedError
+
+    def simulate_grid(self, data):
+        """Optional fast path: score the WHOLE grid in one call.
+
+        Some strategies can evaluate every configuration far cheaper together than
+        one at a time — e.g. when only a subset of parameters affects trade
+        outcomes and the rest are monotone selection thresholds, so results can be
+        pre-aggregated and read off with a cumulative sum.
+
+        Return an iterable of (params, SimResult), or None to use the generic
+        per-config path.  A fast path MUST be bit-identical to looping simulate();
+        implementations are expected to ship a check that proves it.
+        """
+        return None
 
     # -- grid -------------------------------------------------------------
     def grid(self) -> Iterator[dict]:
@@ -115,7 +173,8 @@ def from_positions(data: pd.DataFrame, position: np.ndarray) -> SimResult:
     rets = held * bar_ret
 
     entries = int(np.sum((pos != 0) & (np.roll(pos, 1) == 0)))
-    return SimResult(returns=rets, n_trades=entries, exposure=float((held != 0).mean()))
+    return SimResult(returns=rets, n_trades=entries,
+                     exposure=float((held != 0).mean()), sequential=True)
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +214,8 @@ def bracket(data: pd.DataFrame, signal: np.ndarray, entry_px: np.ndarray,
     idx, entry, stop, tgt = idx[ok], entry[ok], stop[ok], tgt[ok]
 
     if len(idx) == 0:
-        return SimResult(returns=np.zeros(0), n_trades=0, exposure=0.0)
+        return SimResult(returns=np.zeros(0), n_trades=0, exposure=0.0,
+                         sequential=False)
 
     exit_px = np.full(len(idx), np.nan)
     done = np.zeros(len(idx), dtype=bool)
@@ -175,4 +235,4 @@ def bracket(data: pd.DataFrame, signal: np.ndarray, entry_px: np.ndarray,
     exit_px[~done] = c[idx[~done] + timeout]
 
     return SimResult(returns=exit_px / entry - 1.0, n_trades=len(idx),
-                     exposure=float(held.sum() / n))
+                     exposure=float(held.sum() / n), sequential=False, bar_index=idx)
