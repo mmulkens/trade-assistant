@@ -27,6 +27,25 @@ def ema(series: pd.Series, period: int) -> pd.Series:
     return series.ewm(span=period, adjust=False).mean()
 
 
+def sma(series: pd.Series, period: int) -> pd.Series:
+    """Simple Moving Average — the unweighted rolling mean over `period` bars.
+
+    The EMA above is what the trend-following strategies (A–D) stack; this is
+    the complementary unweighted average that the VCP screener's Minervini
+    trend template is specified against (price > SMA50 > SMA150 > SMA200, with a
+    rising SMA200).  Minervini's template is defined on *simple* moving averages,
+    so the screener must not substitute the EMA stack the engine already
+    computes — the two answer subtly different questions and the convention here
+    is the SMA one.
+
+    The first `period-1` positions are NaN (insufficient history); callers that
+    need a rising-slope test must allow for that warm-up on top of `period`.
+    Lives here, beside `ema`, so moving-average math stays in the one shared
+    module both the engine and the screener import (no parallel re-implementation).
+    """
+    return series.rolling(period).mean()
+
+
 def macd(
     close: pd.Series,
     fast: int = 12,

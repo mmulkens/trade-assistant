@@ -356,6 +356,77 @@ reporting:
 
 
 # -----------------------------------------------------------------------------
+# VCP Screener (standalone daily watchlist — NOT a WF strategy, screening-only)
+# -----------------------------------------------------------------------------
+# A once-daily screener that surfaces US (EU once its data layer exists) equities
+# in a Volatility Contraction Pattern, ranked for manual review.  Thresholds here
+# are v1 starting points to be calibrated against observed distributions — the
+# module logs every gate's value (even for rejected names) for exactly that.
+screener:
+  # --- Output ---
+  db_path: './data/screener.db'   # SQLite watchlist history (separate from signals.db)
+  csv_dir: './reports'            # Timestamped CSV per run: vcp_watchlist_<scan_date>.csv
+
+  # --- Reference currency & FX (liquidity gate only; ratios are scale-free) ---
+  reference_currency: 'EUR'       # Home currency — the dollar-volume floor is read in EUR
+  fx_rates:                       # STATIC map {CCY: multiplier to reference ccy}; not a live feed.
+    USD: 0.92                     #   $1 ≈ €0.92 (v1 placeholder — replace with a feed when EU lands)
+    GBP: 1.17
+    CHF: 1.06
+    EUR: 1.0
+
+  # --- Step 1: liquidity & structural gates ---
+  liquidity_window: 50            # Bars for the median dollar-volume
+  min_dollar_vol_ref: 1000000     # Min 20d median close×volume, in reference currency (EUR)
+  min_price: 5.0                  # Min share price in NATIVE currency (<=0 disables)
+  sma_fast: 50                    # Minervini trend template SMAs (SIMPLE MAs, not the engine's EMAs)
+  sma_mid: 150
+  sma_slow: 200
+  sma200_slope_bars: 21           # SMA200 must be rising over ~1 month (21 trading bars)
+  min_above_52w_low_pct: 25.0     # Price must be ≥ this % above its 52-week low
+  max_below_52w_high_pct: 25.0    # Price must be within this % of its 52-week high
+  high_low_lookback: 252          # Bars for the 52-week high/low
+
+  # --- Step 2: region-aware relative strength (cross-sectional) ---
+  rs_lookbacks: [63, 126, 189, 252]   # Trailing windows blended into the RS metric
+  rs_weights: [2.0, 1.0, 1.0, 1.0]    # Recent window weighted up (IBD-style)
+  rs_rank_min: 70.0               # Keep names in the top (100 - this) percentile of their market
+
+  # --- Step 3: loose contraction pre-filter (OPTIONAL — a speed throttle) ---
+  enable_contraction_prefilter: false  # Default off; enable only if the survivor set makes Step 4 slow
+  atr_fast: 20                    # ATR20 / ATR100 contraction ratio
+  atr_slow: 100
+  atr_ratio_max: 0.85             # LOOSE: cull only names not contracting at all (calibrate)
+  prefilter_use_volume: false     # Optional volume dry-up complement (permissive)
+  prefilter_vol_recent_bars: 10
+  prefilter_vol_base_bars: 50
+  prefilter_volume_dryup_max: 1.0
+
+  # --- Step 4: breakpoint base detector (robust two-segment fit on log price) ---
+  breakpoint_window: 200          # Bars searched for the knot
+  min_base: 30                    # Base (right leg) must be ≥ this many bars (knot ≥ ~30d old)
+  max_base: 120                   # … and ≤ this many bars
+  min_left: 80                    # Left (advance) leg must be ≥ this many bars
+  flat_right_max: 0.003          # |right-leg log-slope/day| ≤ this to count as a flat base
+  min_left_r2: 0.0                # Optional floor on the advance leg's fit inside the argmax (0 = off)
+  min_right_r2: 0.0               # Optional gate on the base leg's fit (0 = off)
+  min_left_slope: 0.0             # Require a positive prior advance (0 = off; set >0 to demand one)
+  jitter_lookback: 2              # Re-locate the base 1..N bars earlier to measure knot stability
+  max_jitter_bars: 0              # Reject if base_start moves > this many bars (0 = diagnostic only)
+
+  # --- Step 5: base-dependent finetune (windows derived from base_length) ---
+  telescope_fractions: [0.125, 0.25, 0.5, 1.0]  # Nested sub-windows as fractions of base_length
+  telescope_min_window: 3         # Floor for a telescope sub-window
+  final_fraction: 0.25            # Final (terminal) window = this fraction of base_length
+  final_min_window: 5             # Floor for the final window
+  tightness_band_pct: 4.0         # STRICT: every bar in the final window must range ≤ this % of close
+  gate_telescope: true            # Telescope ordering is a hard gate
+  gate_tightness: true            # Strict-persistence tightness is a hard gate
+  gate_per_contraction_dryup: false  # Base-scoped dry-up as a gate (default diagnostic-only)
+  per_contraction_dryup_max: 1.0
+
+
+# -----------------------------------------------------------------------------
 # Logging
 # -----------------------------------------------------------------------------
 logging:
